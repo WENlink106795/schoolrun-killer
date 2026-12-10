@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "campus_id": "generic-university-template",
+  "campus_name": "示例大学（主校区）",
+  "short_name": "示例大学",
+  "address": "北京市（示例模板，请替换为实际校区地址）",
+  "postcode": "100000",
+  "coord_system": "gcj02",
+  "default_start": [39.904200, 116.407400],
+  "stadium_anchors": [
+    [39.905000, 116.407400],
+    [39.904650, 116.407850],
+    [39.903750, 116.407850],
+    [39.903400, 116.407400],
+    [39.903750, 116.406950],
+    [39.904650, 116.406950]
+  ],
+  "landmarks": [
+    {
+      "id": "main_stadium",
+      "name": "示例主田径场",
+      "category": "stadium",
+      "lat": 39.904200,
+      "lon": 116.407400,
+      "note": "默认起跑中心（支持 gcj02 / wgs84 / bd09，由顶部 coord_system 指定）"
+    }
+  ]
+}

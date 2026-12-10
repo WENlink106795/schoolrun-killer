@@ -1,0 +1,27 @@
+# Node / Frontend
+node_modules/
+dist/
+*.local
+
+# Rust / Tauri
+src-tauri/target/
+src-tauri/gen/
+dist_release/
+
+# Logs & OS artifacts
+*.log
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Local secrets & code-signing material
+.env
+.env.*
+*.pfx
+*.p12
+*.key
+*.cer
+*.pem
+config.json
+track.json
+run_checkpoint.json
