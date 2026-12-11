@@ -2,6 +2,7 @@ pub mod app_profiles;
 pub mod campus;
 pub mod cli;
 pub mod engine;
+pub mod gait_waveform;
 pub mod geo;
 pub mod mumu;
 pub mod ocr;
@@ -1321,15 +1322,23 @@ fn ensure_connected_mumu_client(state: &AppState) -> Result<MumuClient, String> 
     };
 
     let (status, client_opt, log_msg) = discover_and_connect_mumu(&target_pkg);
-    if let Ok(mut core) = state.lock() {
+    let old_feeder = if let Ok(mut core) = state.lock() {
         let ok = status.connected;
         core.mumu_status = status.clone();
-        if let Some(ref c) = client_opt {
-            core.engine.attach_client(Some(c.clone()));
-        }
+        let h = if let Some(ref c) = client_opt {
+            core.engine.attach_client_detached(Some(c.clone()))
+        } else {
+            None
+        };
         if ok {
             core.push_log("success", log_msg);
         }
+        h
+    } else {
+        None
+    };
+    if let Some(h) = old_feeder {
+        let _ = h.join();
     }
     client_opt.ok_or_else(|| status.message)
 }
@@ -1429,12 +1438,13 @@ fn spawn_mumu_background_threads(state: AppState) {
 
                 if let Some(target_pkg) = target_pkg_opt {
                     let (status, client_opt, log_msg) = discover_and_connect_mumu(&target_pkg);
-                    let sync_client = if status.connected && client_opt.is_some() {
+                    let (sync_client, old_feeder) = if status.connected && client_opt.is_some() {
                         let mut sync_target = None;
+                        let mut detached_h = None;
                         if let Ok(mut core) = reconnect_state.lock() {
                             if !core.mumu_status.connected && !core.sim.is_enabled() {
                                 core.mumu_status = status;
-                                core.engine.attach_client(client_opt.clone());
+                                detached_h = core.engine.attach_client_detached(client_opt.clone());
                                 core.push_log("success", log_msg);
                                 if core.route_doc.waypoints.is_empty()
                                     && !core.engine.has_resumable_progress()
@@ -1444,7 +1454,7 @@ fn spawn_mumu_background_threads(state: AppState) {
                                 }
                             }
                         }
-                        sync_target
+                        (sync_target, detached_h)
                     } else {
                         if first_probe {
                             if let Ok(mut core) = reconnect_state.lock() {
@@ -1454,8 +1464,11 @@ fn spawn_mumu_background_threads(state: AppState) {
                                 }
                             }
                         }
-                        None
+                        (None, None)
                     };
+                    if let Some(h) = old_feeder {
+                        let _ = h.join();
+                    }
 
                     if let Some(client) = sync_client {
                         if let Ok(Some((lat, lon))) = client.gps_status() {
@@ -2773,11 +2786,17 @@ fn clear_run_checkpoint(state: State<'_, AppState>) -> Result<TickStateDto, Stri
 
 #[tauri::command]
 fn emergency_stop(state: State<'_, AppState>) -> Result<TickStateDto, String> {
-    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    core.engine.emergency_stop();
-    core.drain_engine_logs();
-    core.save_checkpoint_now();
-    Ok(core.tick_state_dto())
+    let (dto, old_feeder) = {
+        let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        let h = core.engine.emergency_stop_detached();
+        core.drain_engine_logs();
+        core.save_checkpoint_now();
+        (core.tick_state_dto(), h)
+    };
+    if let Some(h) = old_feeder {
+        let _ = h.join();
+    }
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -2999,12 +3018,18 @@ async fn reconnect_mumu(state: State<'_, AppState>) -> Result<TickStateDto, Stri
             .await
             .map_err(|e| format!("重连 MuMu12 任务异常: {e}"))?;
 
-    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    let ok = status.connected;
-    core.mumu_status = status;
-    core.engine.attach_client(client_opt);
-    core.push_log(if ok { "success" } else { "warn" }, log_msg);
-    Ok(core.tick_state_dto())
+    let (dto, old_feeder) = {
+        let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        let ok = status.connected;
+        core.mumu_status = status;
+        let h = core.engine.attach_client_detached(client_opt);
+        core.push_log(if ok { "success" } else { "warn" }, log_msg);
+        (core.tick_state_dto(), h)
+    };
+    if let Some(h) = old_feeder {
+        let _ = h.join();
+    }
+    Ok(dto)
 }
 
 #[tauri::command]
@@ -3233,45 +3258,57 @@ async fn provision_mumu12(state: State<'_, AppState>) -> Result<ProvisionActionR
     .map_err(|e| format!("配置 MuMu12 任务异常: {e}"))?;
 
     let collected = logs_buf.lock().map(|g| g.clone()).unwrap_or_default();
-    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+    let (res_dto, old_feeder) = {
+        let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
 
-    match res {
-        Ok((prov, (status, client_opt, _))) => {
-            let detail = format!(
-                "已就绪 Android {} 实例 #{} ({})",
-                prov.android_version, prov.vm_index, prov.serial
-            );
-            if status.connected {
-                core.mumu_status = status;
-                core.engine.attach_client(client_opt);
-            } else {
-                core.mumu_status.vm_index = prov.vm_index;
-                core.mumu_status.gateway_port = status.gateway_port;
-                core.mumu_status.android_version = prov.android_version;
-                core.mumu_status.serial = prov.serial;
-                core.mumu_status.manager_path = Some(prov.manager_path);
-                core.mumu_status.adb_path = prov.adb_path;
-                let built_client = core.mumu_status.build_client();
-                core.engine.attach_client(built_client);
+        match res {
+            Ok((prov, (status, client_opt, _))) => {
+                let detail = format!(
+                    "已就绪 Android {} 实例 #{} ({})",
+                    prov.android_version, prov.vm_index, prov.serial
+                );
+                let h = if status.connected {
+                    core.mumu_status = status;
+                    core.engine.attach_client_detached(client_opt)
+                } else {
+                    core.mumu_status.vm_index = prov.vm_index;
+                    core.mumu_status.gateway_port = status.gateway_port;
+                    core.mumu_status.android_version = prov.android_version;
+                    core.mumu_status.serial = prov.serial;
+                    core.mumu_status.manager_path = Some(prov.manager_path);
+                    core.mumu_status.adb_path = prov.adb_path;
+                    let built_client = core.mumu_status.build_client();
+                    core.engine.attach_client_detached(built_client)
+                };
+                core.push_log("success", detail.clone());
+                (
+                    Ok(ProvisionActionResultDto {
+                        ok: true,
+                        title: "MuMu12 Android 12 部署完成".to_string(),
+                        detail,
+                        logs: collected,
+                    }),
+                    h,
+                )
             }
-            core.push_log("success", detail.clone());
-            Ok(ProvisionActionResultDto {
-                ok: true,
-                title: "MuMu12 Android 12 部署完成".to_string(),
-                detail,
-                logs: collected,
-            })
+            Err(err) => {
+                core.push_log("error", format!("一键配 MuMu12 失败：{err}"));
+                (
+                    Ok(ProvisionActionResultDto {
+                        ok: false,
+                        title: "MuMu12 部署未完成".to_string(),
+                        detail: err,
+                        logs: collected,
+                    }),
+                    None,
+                )
+            }
         }
-        Err(err) => {
-            core.push_log("error", format!("一键配 MuMu12 失败：{err}"));
-            Ok(ProvisionActionResultDto {
-                ok: false,
-                title: "MuMu12 部署未完成".to_string(),
-                detail: err,
-                logs: collected,
-            })
-        }
+    };
+    if let Some(h) = old_feeder {
+        let _ = h.join();
     }
+    res_dto
 }
 
 #[tauri::command]

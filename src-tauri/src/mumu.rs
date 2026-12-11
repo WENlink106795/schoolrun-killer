@@ -1,5 +1,9 @@
 //! MuMu Player 12 / ADB device discovery, screenshot capture, input injection, and mock GPS bridge.
 
+use crate::gait_waveform::{
+    accel_to_mumu_gravity_deg, coupled_cadence_and_stride, GaitWaveformSynthesizer,
+    DEFAULT_SAMPLE_RATE_HZ, MAX_HUMAN_CADENCE_SPM, MIN_HUMAN_CADENCE_SPM,
+};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
@@ -837,6 +841,15 @@ pub(crate) fn post_gateway_window_at(
     action: &str,
     params: serde_json::Value,
 ) -> Result<serde_json::Value, String> {
+    post_gateway_window_at_with_timeout(port, action, params, Duration::from_millis(1200))
+}
+
+pub(crate) fn post_gateway_window_at_with_timeout(
+    port: u16,
+    action: &str,
+    params: serde_json::Value,
+    timeout: Duration,
+) -> Result<serde_json::Value, String> {
     if port == 0 {
         return Err("网关端口无效 (0)".to_string());
     }
@@ -850,9 +863,9 @@ pub(crate) fn post_gateway_window_at(
         serde_json::to_vec(&payload).map_err(|e| format!("序列化网关请求失败: {e}"))?;
 
     let addr = SocketAddr::from(([127, 0, 0, 1], port));
-    let timeout = Duration::from_millis(1200);
     let mut stream = TcpStream::connect_timeout(&addr, timeout)
         .map_err(|e| format!("连接 MuMu 网关 127.0.0.1:{port} 失败: {e}"))?;
+    let _ = stream.set_nodelay(true);
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(timeout));
 
@@ -1195,6 +1208,39 @@ impl MumuClient {
         post_gateway_window_at(port, action, params)
     }
 
+    pub fn post_gateway_window_fast(
+        &self,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let port = if self.gateway_port > 0 {
+            self.gateway_port
+        } else {
+            DEFAULT_GATEWAY_PORT
+        };
+        post_gateway_window_at_with_timeout(port, action, params, Duration::from_millis(350))
+    }
+
+    /// Injects a 3-axis accelerometer sample `(ax, ay, az)` in `m/s²` over the loopback HTTP gateway.
+    ///
+    /// MuMu12's `/player/window` `action: "gravity"` maps `{"x", "y", "z"}` degrees onto
+    /// `sensors_set_device_rotation`, so we convert `(ax, ay, az)` via `accel_to_mumu_gravity_deg`.
+    pub fn set_accelerometer(&self, ax: f64, ay: f64, az: f64) -> Result<(), String> {
+        let (dx, dy, dz) = accel_to_mumu_gravity_deg(ax, ay, az);
+        let rx = (dx * 1000.0).round() / 1000.0;
+        let ry = (dy * 1000.0).round() / 1000.0;
+        let rz = (dz * 1000.0).round() / 1000.0;
+        self.post_gateway_window_fast(
+            "gravity",
+            serde_json::json!({
+                "x": rx,
+                "y": ry,
+                "z": rz,
+            }),
+        )
+        .map(|_| ())
+    }
+
     pub fn set_wgs84(&self, lat: f64, lon: f64) -> Result<(), String> {
         let (out_lat, out_lon) = self.convert_wgs84_for_mumu(lat, lon)?;
         let gw_res = self.post_gateway_window(
@@ -1236,7 +1282,7 @@ impl MumuClient {
     }
 
     pub fn shake(&self) -> Result<(), String> {
-        let gw_res = self.post_gateway_window(
+        let gw_res = self.post_gateway_window_fast(
             "tool_click",
             serde_json::json!({ "type": "shake" }),
         );
@@ -1349,10 +1395,22 @@ fn extract_location_gps(text: &str) -> Option<(f64, f64)> {
 
 // ---------- StepFeeder ----------
 
+fn atomic_load_f64(a: &AtomicU64) -> f64 {
+    f64::from_bits(a.load(Ordering::Acquire))
+}
+
+fn atomic_store_f64(a: &AtomicU64, val: f64) {
+    a.store(val.to_bits(), Ordering::Release);
+}
+
 pub struct StepFeeder {
     active: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
-    cadence_spm: Arc<Mutex<f64>>,
+    cadence_spm_bits: Arc<AtomicU64>,
+    human_cadence_bits: Arc<AtomicU64>,
+    speed_ms_bits: Arc<AtomicU64>,
+    shake_ratio_bits: Arc<AtomicU64>,
+    sample_rate_hz: u32,
     steps_counter: Arc<AtomicU64>,
     client: MumuClient,
     handle: Mutex<Option<JoinHandle<()>>>,
@@ -1360,11 +1418,25 @@ pub struct StepFeeder {
 
 impl StepFeeder {
     pub fn new(client: MumuClient, cadence_spm: f64) -> Self {
+        Self::with_sample_rate(client, cadence_spm, DEFAULT_SAMPLE_RATE_HZ)
+    }
+
+    pub fn with_sample_rate(client: MumuClient, cadence_spm: f64, sample_rate_hz: u32) -> Self {
         let clamped = clamp_cadence(cadence_spm);
+        let init_human = if cadence_spm.is_finite() && cadence_spm > MAX_CADENCE_SPM {
+            cadence_spm.clamp(MIN_HUMAN_CADENCE_SPM, MAX_HUMAN_CADENCE_SPM)
+        } else {
+            (clamped / SHAKE_PER_HUMAN_STEP_RATIO)
+                .clamp(MIN_HUMAN_CADENCE_SPM, MAX_HUMAN_CADENCE_SPM)
+        };
         Self {
             active: Arc::new(AtomicBool::new(false)),
             stop_flag: Arc::new(AtomicBool::new(false)),
-            cadence_spm: Arc::new(Mutex::new(clamped)),
+            cadence_spm_bits: Arc::new(AtomicU64::new(clamped.to_bits())),
+            human_cadence_bits: Arc::new(AtomicU64::new(init_human.to_bits())),
+            speed_ms_bits: Arc::new(AtomicU64::new(2.78f64.to_bits())),
+            shake_ratio_bits: Arc::new(AtomicU64::new(SHAKE_PER_HUMAN_STEP_RATIO.to_bits())),
+            sample_rate_hz: crate::gait_waveform::clamp_sample_rate_hz(sample_rate_hz),
             steps_counter: Arc::new(AtomicU64::new(0)),
             client,
             handle: Mutex::new(None),
@@ -1382,45 +1454,136 @@ impl StepFeeder {
 
         let active = Arc::clone(&self.active);
         let stop_flag = Arc::clone(&self.stop_flag);
-        let cadence_spm = Arc::clone(&self.cadence_spm);
+        let cadence_spm_bits = Arc::clone(&self.cadence_spm_bits);
+        let human_cadence_bits = Arc::clone(&self.human_cadence_bits);
+        let speed_ms_bits = Arc::clone(&self.speed_ms_bits);
+        let shake_ratio_bits = Arc::clone(&self.shake_ratio_bits);
         let steps_counter = Arc::clone(&self.steps_counter);
         let client = self.client.clone();
+        let sample_rate_hz = self.sample_rate_hz;
 
         let h = thread::Builder::new()
             .name("mumu-step-feeder".to_string())
             .spawn(move || {
                 let mut rng = rand::thread_rng();
+                let mut synth = GaitWaveformSynthesizer::with_sample_rate(
+                    rng.gen(),
+                    sample_rate_hz,
+                );
                 let mut next_at = Instant::now();
                 let mut ar_jitter: f64 = 0.0;
+                let mut use_fallback_shake = false;
+                let mut consecutive_accel_failures = 0u32;
+                let mut settled_rest = true;
+                let mut last_shake_at = Instant::now() - Duration::from_secs(2);
+
+                let sleep_interruptible = |target: Instant| {
+                    let now = Instant::now();
+                    if target > now {
+                        let mut remaining = target - now;
+                        while remaining > Duration::ZERO && !stop_flag.load(Ordering::SeqCst) {
+                            let chunk = remaining.min(Duration::from_millis(25));
+                            thread::sleep(chunk);
+                            remaining = remaining.saturating_sub(chunk);
+                        }
+                    }
+                };
+
                 while !stop_flag.load(Ordering::SeqCst) {
                     if !active.load(Ordering::SeqCst) {
-                        thread::sleep(Duration::from_millis(50));
+                        if !settled_rest && !use_fallback_shake {
+                            let rest = synth.reset_to_rest();
+                            let _ = client.set_accelerometer(rest.ax, rest.ay, rest.az);
+                            settled_rest = true;
+                        }
+                        thread::sleep(Duration::from_millis(25));
                         next_at = Instant::now();
                         ar_jitter = 0.0;
                         continue;
                     }
-                    if client.shake().is_ok() {
-                        steps_counter.fetch_add(1, Ordering::SeqCst);
-                    }
-                    let spm = *cadence_spm.lock().unwrap_or_else(|e| e.into_inner());
-                    let base_iv = (60.0 / spm.max(1.0)).max(MIN_SHAKE_INTERVAL_S);
-                    // AR(1) mean-reverting stride interval jitter (positive lag-1 autocorrelation like human gait)
-                    ar_jitter = (0.65 * ar_jitter + 0.35 * rng.gen_range(-0.035..=0.035))
-                        .clamp(-0.04, 0.04);
-                    let jitter = 1.0 + ar_jitter;
-                    let iv = Duration::from_secs_f64(base_iv * jitter);
-                    next_at += iv;
-                    let now = Instant::now();
-                    if next_at > now {
-                        let mut remaining = next_at - now;
-                        while remaining > Duration::ZERO && !stop_flag.load(Ordering::SeqCst) {
-                            let chunk = remaining.min(Duration::from_millis(50));
-                            thread::sleep(chunk);
-                            remaining = remaining.saturating_sub(chunk);
+
+                    if !use_fallback_shake {
+                        settled_rest = false;
+                        let human_spm = atomic_load_f64(&human_cadence_bits);
+                        let speed_ms = atomic_load_f64(&speed_ms_bits);
+                        let ratio = atomic_load_f64(&shake_ratio_bits).clamp(0.28, 0.85);
+                        let dt_s = synth.tick_interval_s();
+                        let sample = synth.next_sample(human_spm, speed_ms, dt_s);
+                        match client.set_accelerometer(sample.ax, sample.ay, sample.az) {
+                            Ok(()) => {
+                                consecutive_accel_failures = 0;
+                                if sample.step_completed {
+                                    steps_counter.fetch_add(1, Ordering::SeqCst);
+                                }
+                                // Phase-synced hybrid magnitude impulse: MuMu12 `gravity` only rotates
+                                // the 9.81 m/s² sphere (`|a| ≈ 9.803`), whereas Android pedometers
+                                // (e.g. com.lptiyu.tanke) detect `sqrt(x²+y²+z²)` peaks; superimposing
+                                // fast gateway `shake()` synced to stance push-off gives both smooth
+                                // 33Hz 3-axis modulation and realistic `|a| > 15 m/s²` step peaks.
+                                if speed_ms > 0.05 {
+                                    let (eff_spm, _) = coupled_cadence_and_stride(human_spm, speed_ms);
+                                    let shake_spm = clamp_cadence(eff_spm * ratio);
+                                    let base_iv_s = (60.0 / shake_spm.max(1.0)).max(MIN_SHAKE_INTERVAL_S);
+                                    let target_iv = Duration::from_secs_f64(base_iv_s * (1.0 + ar_jitter));
+                                    let max_iv = Duration::from_secs_f64(base_iv_s * 1.35);
+                                    let elapsed = last_shake_at.elapsed();
+                                    let in_stance_peak = (0.18..=0.45).contains(&sample.phase);
+                                    if (elapsed >= target_iv && in_stance_peak) || elapsed >= max_iv {
+                                        last_shake_at = Instant::now();
+                                        ar_jitter = (0.65 * ar_jitter + 0.35 * rng.gen_range(-0.035..=0.035))
+                                            .clamp(-0.04, 0.04);
+                                        let _ = client.shake();
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                consecutive_accel_failures += 1;
+                                if err.contains("errcode=") || consecutive_accel_failures >= 3 {
+                                    use_fallback_shake = true;
+                                    if client.shake().is_ok() {
+                                        steps_counter.fetch_add(1, Ordering::SeqCst);
+                                    }
+                                    next_at = Instant::now();
+                                }
+                            }
                         }
-                    } else if now.duration_since(next_at) > Duration::from_millis(350) {
-                        next_at = now;
+                        next_at += Duration::from_secs_f64(dt_s);
+                        let now = Instant::now();
+                        if next_at > now {
+                            sleep_interruptible(next_at);
+                        } else if now.duration_since(next_at) > Duration::from_millis(200) {
+                            next_at = now;
+                        }
+                    } else {
+                        if client.shake().is_ok() {
+                            steps_counter.fetch_add(1, Ordering::SeqCst);
+                        }
+                        let human_spm = atomic_load_f64(&human_cadence_bits);
+                        let ratio = atomic_load_f64(&shake_ratio_bits);
+                        let legacy_spm = atomic_load_f64(&cadence_spm_bits);
+                        let spm = if human_spm.is_finite() && human_spm > 1.0 {
+                            clamp_cadence(human_spm * ratio)
+                        } else {
+                            legacy_spm
+                        };
+                        let base_iv = (60.0 / spm.max(1.0)).max(MIN_SHAKE_INTERVAL_S);
+                        // AR(1) mean-reverting stride interval jitter (positive lag-1 autocorrelation like human gait)
+                        ar_jitter = (0.65 * ar_jitter + 0.35 * rng.gen_range(-0.035..=0.035))
+                            .clamp(-0.04, 0.04);
+                        let iv = Duration::from_secs_f64(base_iv * (1.0 + ar_jitter));
+                        next_at += iv;
+                        let now = Instant::now();
+                        if next_at > now {
+                            sleep_interruptible(next_at);
+                        } else if now.duration_since(next_at) > Duration::from_millis(350) {
+                            next_at = now;
+                        }
                     }
+                }
+
+                if !settled_rest && !use_fallback_shake {
+                    let rest = synth.reset_to_rest();
+                    let _ = client.set_accelerometer(rest.ax, rest.ay, rest.az);
                 }
             })
             .ok();
@@ -1435,25 +1598,61 @@ impl StepFeeder {
         self.active.store(true, Ordering::SeqCst);
     }
 
-    pub fn stop(&self) {
+    /// Signals the worker thread to stop and returns its `JoinHandle` without blocking,
+    /// so callers holding an outer `Mutex` can drop the lock before joining.
+    pub fn signal_stop_and_take_handle(&self) -> Option<JoinHandle<()>> {
         self.active.store(false, Ordering::SeqCst);
         self.stop_flag.store(true, Ordering::SeqCst);
-        let h = {
-            let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(handle) = h {
+        let mut guard = self.handle.lock().unwrap_or_else(|e| e.into_inner());
+        guard.take()
+    }
+
+    pub fn stop(&self) {
+        if let Some(handle) = self.signal_stop_and_take_handle() {
             let _ = handle.join();
         }
     }
 
     pub fn set_cadence(&self, spm: f64) {
-        let mut guard = self.cadence_spm.lock().unwrap_or_else(|e| e.into_inner());
-        *guard = clamp_cadence(spm);
+        let clamped = clamp_cadence(spm);
+        atomic_store_f64(&self.cadence_spm_bits, clamped);
+        let ratio = atomic_load_f64(&self.shake_ratio_bits).max(0.2);
+        let inferred_human = if spm.is_finite() && spm > MAX_CADENCE_SPM {
+            spm.clamp(MIN_HUMAN_CADENCE_SPM, MAX_HUMAN_CADENCE_SPM)
+        } else {
+            (clamped / ratio).clamp(MIN_HUMAN_CADENCE_SPM, MAX_HUMAN_CADENCE_SPM)
+        };
+        atomic_store_f64(&self.human_cadence_bits, inferred_human);
+    }
+
+    /// Lock-free atomic update of instantaneous two-foot running cadence (spm) and speed (m/s).
+    pub fn set_motion(&self, human_spm: f64, speed_ms: f64) {
+        let ratio = atomic_load_f64(&self.shake_ratio_bits).max(0.2);
+        let clean_speed = if speed_ms.is_finite() && speed_ms > 0.0 {
+            speed_ms.clamp(0.0, 5.5)
+        } else {
+            0.0
+        };
+        let clean_human = if human_spm.is_finite() && human_spm > 1.0 {
+            human_spm.clamp(MIN_HUMAN_CADENCE_SPM, MAX_HUMAN_CADENCE_SPM)
+        } else {
+            0.0
+        };
+        atomic_store_f64(&self.speed_ms_bits, clean_speed);
+        atomic_store_f64(&self.human_cadence_bits, clean_human);
+        if clean_human > 0.0 {
+            atomic_store_f64(&self.cadence_spm_bits, clamp_cadence(clean_human * ratio));
+        }
+    }
+
+    pub fn set_shake_ratio(&self, ratio: f64) {
+        if ratio.is_finite() {
+            atomic_store_f64(&self.shake_ratio_bits, ratio.clamp(0.28, 0.85));
+        }
     }
 
     pub fn cadence(&self) -> f64 {
-        *self.cadence_spm.lock().unwrap_or_else(|e| e.into_inner())
+        atomic_load_f64(&self.cadence_spm_bits)
     }
 
     pub fn steps(&self) -> u64 {
@@ -1748,5 +1947,166 @@ mod tests {
         assert!((reqs[0]["params"]["longitude"].as_f64().unwrap() - exp_lon).abs() < 1e-8);
         assert_eq!(reqs[1]["action"], "tool_click");
         assert_eq!(reqs[1]["params"]["type"], "shake");
+    }
+
+    fn spawn_mock_gateway(
+        reject_gravity: bool,
+    ) -> (
+        u16,
+        Arc<Mutex<Vec<serde_json::Value>>>,
+        Arc<AtomicBool>,
+        JoinHandle<()>,
+    ) {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let stop_srv = Arc::clone(&stop_flag);
+
+        let handle = thread::spawn(move || {
+            let _ = listener.set_nonblocking(true);
+            while !stop_srv.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(200)));
+                        let mut raw = Vec::new();
+                        let mut tmp = [0u8; 1024];
+                        let mut body_start = None;
+                        let mut content_len = 0usize;
+                        loop {
+                            match sock.read(&mut tmp) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => {
+                                    raw.extend_from_slice(&tmp[..n]);
+                                    if body_start.is_none() {
+                                        if let Some((_, b)) = find_header_end(&raw) {
+                                            body_start = Some(b);
+                                            let head = String::from_utf8_lossy(&raw[..b]);
+                                            for line in head.lines() {
+                                                if let Some((k, v)) = line.split_once(':') {
+                                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                                        content_len = v.trim().parse().unwrap_or(0);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if let Some(b) = body_start {
+                                        if raw.len().saturating_sub(b) >= content_len {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        if let Some(b) = body_start {
+                            let end = (b + content_len).min(raw.len());
+                            if let Ok(json_body) =
+                                serde_json::from_slice::<serde_json::Value>(&raw[b..end])
+                            {
+                                let id_str = json_body["id"].as_str().unwrap_or("1").to_string();
+                                let is_gravity = json_body["action"] == "gravity";
+                                captured_srv.lock().unwrap().push(json_body);
+                                let resp = if reject_gravity && is_gravity {
+                                    format!(
+                                        r#"{{"id":"{id_str}","errcode":302,"message":"API_ACTION_NOT_SUPPORTED"}}"#
+                                    )
+                                } else {
+                                    format!(r#"{{"id":"{id_str}","errcode":0,"message":"OK"}}"#)
+                                };
+                                let http_resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    resp.len(),
+                                    resp
+                                );
+                                let _ = sock.write_all(http_resp.as_bytes());
+                            }
+                        }
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+        (port, captured, stop_flag, handle)
+    }
+
+    #[test]
+    fn step_feeder_streams_33hz_gravity_waveform_and_falls_back_to_shake() {
+        // Part A: 33Hz gravity stream + pause settle-to-gravity + stop
+        let (port_a, captured_a, stop_srv_a, srv_a) = spawn_mock_gateway(false);
+        let client_a = MumuClient {
+            vm_index: 0,
+            gateway_port: port_a,
+            manager_path: None,
+            adb_path: None,
+            serial: "127.0.0.1:16384".to_string(),
+            mumu_coord: "bd09".to_string(),
+            offset_north_m: 0.0,
+            offset_east_m: 0.0,
+        };
+        let feeder_a = StepFeeder::new(client_a, 78.0);
+        feeder_a.set_motion(180.0, 3.2);
+        feeder_a.start();
+        thread::sleep(Duration::from_millis(480));
+        feeder_a.pause();
+        thread::sleep(Duration::from_millis(80));
+        feeder_a.stop();
+        stop_srv_a.store(true, Ordering::SeqCst);
+        let _ = srv_a.join();
+
+        let reqs_a = captured_a.lock().unwrap();
+        let grav_reqs: Vec<&serde_json::Value> =
+            reqs_a.iter().filter(|r| r["action"] == "gravity").collect();
+        let shake_reqs: Vec<&serde_json::Value> = reqs_a
+            .iter()
+            .filter(|r| r["action"] == "tool_click" && r["params"]["type"] == "shake")
+            .collect();
+        assert!(
+            grav_reqs.len() >= 10,
+            "expected >=10 33Hz gravity samples in 480ms, got {}",
+            grav_reqs.len()
+        );
+        assert!(
+            !shake_reqs.is_empty(),
+            "expected phase-synced hybrid shake impulse alongside gravity stream"
+        );
+        let last_grav = grav_reqs.last().unwrap();
+        assert_eq!(last_grav["params"]["x"], 0.0);
+        assert_eq!(last_grav["params"]["y"], 0.0);
+        assert_eq!(last_grav["params"]["z"], 0.0);
+        assert!(feeder_a.steps() >= 1, "steps={}", feeder_a.steps());
+
+        // Part B: errcode=302 unsupported triggers automatic seamless fallback to shake()
+        let (port_b, captured_b, stop_srv_b, srv_b) = spawn_mock_gateway(true);
+        let client_b = MumuClient {
+            vm_index: 0,
+            gateway_port: port_b,
+            manager_path: None,
+            adb_path: None,
+            serial: "127.0.0.1:16384".to_string(),
+            mumu_coord: "bd09".to_string(),
+            offset_north_m: 0.0,
+            offset_east_m: 0.0,
+        };
+        let feeder_b = StepFeeder::new(client_b, 78.0);
+        feeder_b.set_motion(180.0, 3.2);
+        feeder_b.start();
+        thread::sleep(Duration::from_millis(200));
+        feeder_b.stop();
+        stop_srv_b.store(true, Ordering::SeqCst);
+        let _ = srv_b.join();
+
+        let reqs_b = captured_b.lock().unwrap();
+        assert!(reqs_b.iter().any(|r| r["action"] == "gravity"));
+        assert!(reqs_b
+            .iter()
+            .any(|r| r["action"] == "tool_click" && r["params"]["type"] == "shake"));
+        assert!(feeder_b.steps() >= 1);
     }
 }

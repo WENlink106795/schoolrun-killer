@@ -70,7 +70,7 @@
 ## 快速开始
 
 ### 方式 A：直接运行便携版（推荐）
-1. 前往 [Releases](https://github.com/WENlink106795/schoolrun-killer/releases) 下载最新 `schoolrun-killer-v1.0.1-win64-portable.zip` 并解压。
+1. 前往 [Releases](https://github.com/WENlink106795/schoolrun-killer/releases) 下载最新 `schoolrun-killer-v1.0.2-win64-portable.zip` 并解压。
 2. 准备 **MuMu 模拟器 12（Android 12）**：
    - 可直接在 `SchoolRunKiller.exe` 的「软件与反检测 (`Ctrl+3`)」面板点击 **「一键配 MuMu12」**——若本机尚未安装模拟器，程序会自动联网拉取网易官方 64 位 Android 12 离线完整包并请求 Windows UAC 管理员权限完成静默部署与 1080×1920 竖屏非 Root 锁定；
    - 在模拟器「设置 → 机型」中选择任意主流手机品牌预设。

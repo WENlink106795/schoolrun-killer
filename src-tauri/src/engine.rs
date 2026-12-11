@@ -12,6 +12,7 @@ use crate::sim::SimDriverState;
 use crate::storage::RunCheckpoint;
 use rand::{Rng, SeedableRng};
 use serde::{Deserialize, Serialize};
+use std::thread::JoinHandle;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const FACE_SLOW_SPEED_MS: f64 = 0.65;
@@ -163,12 +164,19 @@ impl MotionEngine {
     }
 
     pub fn attach_client(&mut self, client: Option<MumuClient>) {
+        let _ = self.attach_client_detached(client);
+    }
+
+    /// Attaches a new `MumuClient`, signaling any existing `StepFeeder` to stop without blocking.
+    /// Returns the old feeder's `JoinHandle` so callers can join it after releasing outer locks.
+    pub fn attach_client_detached(&mut self, client: Option<MumuClient>) -> Option<JoinHandle<()>> {
         self.stop_motion();
-        self.stop_feeder();
+        let old_handle = self.stop_feeder_detached();
         self.client = client;
         self.hold_reason = None;
         self.consecutive_send_failures = 0;
         self.deferred_push = None;
+        old_handle
     }
 
     pub fn is_running(&self) -> bool {
@@ -354,7 +362,7 @@ impl MotionEngine {
         }
     }
 
-    fn ensure_feeder_running(&mut self, cadence_spm: f64) {
+    fn ensure_feeder_running(&mut self, cadence_spm: f64, speed_ms: f64) {
         if self.client.is_none() && self.feeder.is_none() {
             return;
         }
@@ -365,15 +373,18 @@ impl MotionEngine {
         };
         if self.feeder.is_none() {
             if let Some(ref client) = self.client {
-                self.feeder = Some(StepFeeder::new(client.clone(), shake_rate));
+                let feeder = StepFeeder::new(client.clone(), shake_rate);
+                feeder.set_shake_ratio(self.shake_ratio);
+                self.feeder = Some(feeder);
             }
         }
         if let Some(ref feeder) = self.feeder {
+            feeder.set_shake_ratio(self.shake_ratio);
+            feeder.set_motion(cadence_spm, speed_ms);
             if !self.feeder_started {
                 feeder.start();
                 self.feeder_started = true;
             }
-            feeder.set_cadence(shake_rate);
             feeder.resume();
             self.feeder_paused = false;
         }
@@ -381,18 +392,21 @@ impl MotionEngine {
 
     fn pause_feeder(&mut self) {
         if let Some(ref feeder) = self.feeder {
+            feeder.set_motion(0.0, 0.0);
             feeder.pause();
         }
         self.feeder_paused = true;
     }
 
-    fn stop_feeder(&mut self) {
-        if let Some(ref feeder) = self.feeder {
-            feeder.stop();
-        }
+    fn stop_feeder_detached(&mut self) -> Option<JoinHandle<()>> {
+        let handle = self
+            .feeder
+            .as_ref()
+            .and_then(|feeder| feeder.signal_stop_and_take_handle());
         self.feeder = None;
         self.feeder_started = false;
         self.feeder_paused = false;
+        handle
     }
 
     pub fn feeder_active(&self) -> bool {
@@ -615,14 +629,21 @@ impl MotionEngine {
     }
 
     pub fn emergency_stop(&mut self) {
+        let _ = self.emergency_stop_detached();
+    }
+
+    /// Immediately zeroes speed and signals `StepFeeder` to stop without blocking on TCP/join I/O.
+    /// Returns the feeder `JoinHandle` so callers can join it after dropping any outer `AppState` lock.
+    pub fn emergency_stop_detached(&mut self) -> Option<JoinHandle<()>> {
         self.mode = "idle".to_string();
         self.hold_reason = None;
         self.joystick_strength = 0.0;
         self.current_speed_ms = 0.0;
         self.rejoin_active = false;
         self.rejoin_target = None;
-        self.stop_feeder();
+        let handle = self.stop_feeder_detached();
         self.push_log("紧急停止：已归零速度并终止步频脉冲");
+        handle
     }
 
     pub fn set_hold(&mut self, reason: Option<String>) {
@@ -789,7 +810,7 @@ impl MotionEngine {
             self.current_speed_ms = v;
             self.moved_m += dist_m;
             self.append_trail(nlat, nlon);
-            self.ensure_feeder_running(sample.cadence_spm);
+            self.ensure_feeder_running(sample.cadence_spm, v);
             return;
         }
 
@@ -831,7 +852,7 @@ impl MotionEngine {
                     self.moved_m += move_m;
                     self.route_run_m += move_m;
                     self.append_trail(nlat, nlon);
-                    self.ensure_feeder_running(sample.cadence_spm);
+                    self.ensure_feeder_running(sample.cadence_spm, v);
 
                     if haversine_m(self.lat, self.lon, target.lat, target.lon)
                         <= REJOIN_ARRIVAL_TOL_M
@@ -893,7 +914,7 @@ impl MotionEngine {
             self.moved_m += dist_m;
             self.route_run_m += dist_m;
             self.append_trail(pos.lat, pos.lon);
-            self.ensure_feeder_running(sample.cadence_spm);
+            self.ensure_feeder_running(sample.cadence_spm, v);
 
             if let Some(tm) = self.route_target_m {
                 if self.route_run_m >= tm {
