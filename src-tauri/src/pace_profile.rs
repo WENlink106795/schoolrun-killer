@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use std::f64::consts::PI;
 
 pub const PACE_HARD_MIN_S: f64 = 210.0; // 3'30"/km
-pub const PACE_HARD_MAX_S: f64 = 450.0; // 7'30"/km
+pub const PACE_HARD_MAX_S: f64 = 630.0; // 10'30"/km
 pub const MAX_ACCEL_SLEW_MS2: f64 = 0.45;
 pub const CORNER_ANGLE_THRESHOLD_DEG: f64 = 28.0;
 
@@ -460,7 +460,7 @@ mod tests {
         let cfg = PaceConfig {
             enabled: true,
             min_pace_min: 2.0,  // Attempt faster than 3'30"/km -> must clamp to 210s
-            max_pace_min: 10.0, // Attempt slower than 7'30"/km -> must clamp to 450s
+            max_pace_min: 12.0, // Attempt slower than 10'30"/km -> must clamp to 630s
             style: PaceStyle::Wave,
             corner_slowdown: true,
             jitter_ratio: 0.06,
@@ -481,6 +481,27 @@ mod tests {
                 s1.pace_s_per_km
             );
         }
+
+        // Verify slow pace up to 10'30"/km (630s) is accepted without premature 450s clamping
+        let slow_cfg = PaceConfig {
+            enabled: true,
+            min_pace_min: 9.8,
+            max_pace_min: 10.5,
+            style: PaceStyle::Steady,
+            corner_slowdown: false,
+            jitter_ratio: 0.0,
+            seed: Some(7),
+        };
+        let mut slow_p = HumanPaceProfile::new(slow_cfg, 2000.0);
+        let mut saw_slow = false;
+        for i in 0..40 {
+            let s = slow_p.sample(0.5, i as f64 * 20.0, 2000.0, 0.0);
+            assert!(s.pace_s_per_km <= 630.0 + 1e-6);
+            if s.pace_s_per_km > 540.0 {
+                saw_slow = true;
+            }
+        }
+        assert!(saw_slow, "expected pace > 540s when configured near 10'30\"/km");
     }
 
     #[test]

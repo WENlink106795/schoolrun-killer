@@ -582,13 +582,7 @@ fn parse_cp_progress_token(cleaned: &str) -> Option<(u32, Option<u32>)> {
     None
 }
 
-/// Parses recognized OCR text lines into a structured `RunScreenState`.
-pub fn parse_run_lines(lines: &[String]) -> RunScreenState {
-    parse_run_lines_with_keywords(lines, &[])
-}
-
-/// Parses recognized OCR text lines with additional app-specific verification keywords.
-pub fn parse_run_lines_with_keywords(
+fn parse_metrics_lines_with_keywords(
     lines: &[String],
     extra_keywords: &[String],
 ) -> RunScreenState {
@@ -675,8 +669,44 @@ pub fn parse_run_lines_with_keywords(
 
     let joined = lines.join(" ");
     state.face_verify = is_verify_dialog_text_with_extra(&joined, extra_keywords);
-    state.paused = is_pause_controls_text(&joined);
+    state
+}
 
+/// Parses recognized OCR text lines into a structured `RunScreenState`.
+pub fn parse_run_lines(lines: &[String]) -> RunScreenState {
+    parse_run_lines_with_keywords(lines, &[])
+}
+
+/// Parses recognized OCR text lines with additional app-specific verification keywords.
+pub fn parse_run_lines_with_keywords(
+    lines: &[String],
+    extra_keywords: &[String],
+) -> RunScreenState {
+    let mut state = parse_metrics_lines_with_keywords(lines, extra_keywords);
+    let joined = lines.join(" ");
+    state.paused = is_pause_controls_text(&joined);
+    state
+}
+
+/// Parses region-isolated OCR text lines so `is_pause_controls_text` ONLY inspects `CROP_CONTROLS`.
+pub fn parse_run_regions_with_keywords(
+    stats_lines: &[String],
+    point_lines: &[String],
+    dialog_lines: &[String],
+    ctrl_lines: &[String],
+    extra_keywords: &[String],
+) -> RunScreenState {
+    let mut metrics_lines =
+        Vec::with_capacity(stats_lines.len() + point_lines.len() + dialog_lines.len());
+    metrics_lines.extend_from_slice(dialog_lines);
+    metrics_lines.extend_from_slice(stats_lines);
+    metrics_lines.extend_from_slice(point_lines);
+
+    let mut state = parse_metrics_lines_with_keywords(&metrics_lines, extra_keywords);
+    state.paused = !ctrl_lines.is_empty() && is_pause_controls_text(&ctrl_lines.join(" "));
+    if !ctrl_lines.is_empty() {
+        state.raw_lines.extend_from_slice(ctrl_lines);
+    }
     state
 }
 
@@ -794,40 +824,49 @@ pub fn analyze_screenshot_png_with_keywords(
     let pause_red = has_pause_red_button(&img);
     let green_checks = count_green_checkmarks(&img);
 
-    let mut all_lines: Vec<String> = Vec::new();
+    let mut dialog_lines: Vec<String> = Vec::new();
+    let mut stats_lines: Vec<String> = Vec::new();
+    let mut point_lines: Vec<String> = Vec::new();
+    let mut ctrl_lines: Vec<String> = Vec::new();
     let mut ocr_ok = false;
 
     if dimmed_dialog {
         let dialog_crop = crop_rgba(&img, CROP_DIALOG);
         if let Ok(lines) = recognize_image_winrt(&dialog_crop) {
             ocr_ok = true;
-            all_lines.extend(lines);
+            dialog_lines.extend(lines);
         }
     }
 
     let stats_crop = crop_rgba(&img, CROP_STATS);
     if let Ok(lines) = recognize_image_winrt(&stats_crop) {
         ocr_ok = true;
-        all_lines.extend(lines);
+        stats_lines.extend(lines);
     }
 
     let point_crop = crop_rgba(&img, CROP_POINT);
     if let Ok(lines) = recognize_image_winrt(&point_crop) {
         ocr_ok = true;
-        all_lines.extend(lines);
+        point_lines.extend(lines);
     }
 
     if pause_red {
         let ctrl_crop = crop_rgba(&img, CROP_CONTROLS);
         if let Ok(lines) = recognize_image_winrt(&ctrl_crop) {
             ocr_ok = true;
-            all_lines.extend(lines);
+            ctrl_lines.extend(lines);
         }
     }
 
     // Fallback: if stats couldn't be read and visual content exists, check dialog region for face verify
     let mut state = if ocr_ok {
-        let mut s = parse_run_lines_with_keywords(&all_lines, extra_keywords);
+        let mut s = parse_run_regions_with_keywords(
+            &stats_lines,
+            &point_lines,
+            &dialog_lines,
+            &ctrl_lines,
+            extra_keywords,
+        );
         if s.distance_km.is_none() && s.elapsed_s.is_none() && !dimmed_dialog && has_visual_content(&img) {
             let dialog_crop = crop_rgba(&img, CROP_DIALOG);
             if let Ok(d_lines) = recognize_image_winrt(&dialog_crop) {
@@ -847,15 +886,8 @@ pub fn analyze_screenshot_png_with_keywords(
         }
     };
 
-    if pause_red && !ocr_ok {
-        state.paused = true;
-    } else if pause_red && !state.paused {
-        // Only mark paused if controls text confirms or OCR wasn't available;
-        // if controls OCR succeeded without pause text, respect text check.
-        let ctrl_text = all_lines.join(" ");
-        if ctrl_text.trim().is_empty() {
-            state.paused = true;
-        }
+    if ctrl_lines.is_empty() {
+        state.paused = false;
     }
 
     if state.cp_done.is_none() && green_checks > 0 {
@@ -990,8 +1022,18 @@ mod tests {
             .unwrap();
 
         let state = analyze_screenshot_png(&png_bytes).expect("analyze_screenshot_png should succeed");
-        assert!(state.paused);
+        assert!(!state.paused);
         assert_eq!(state.cp_done, Some(1));
         assert!(!state.face_verify);
+
+        // Also ensure CROP_CONTROLS isolation prevents stats/dialog "结束" from pausing
+        let st = parse_run_regions_with_keywords(
+            &["跑步结束后查看".to_string()],
+            &[],
+            &[],
+            &["长按暂停".to_string()],
+            &[],
+        );
+        assert!(!st.paused);
     }
 }

@@ -661,7 +661,7 @@ fn run_single_sim_scenario(spec: &SimScenarioSpec) -> SimScenarioResult {
     let passed = punched >= cp_needed
         && total_dist_m >= target_m - 5.0
         && total_dist_m < target_m + 100.0
-        && (180.0..=480.0).contains(&avg_pace_s)
+        && (180.0..=660.0).contains(&avg_pace_s)
         && finish_confirm >= 2
         && max_step_m < 10.0;
 

@@ -4,6 +4,8 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::f64::consts::PI;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -16,6 +18,8 @@ use std::os::windows::process::CommandExt;
 
 #[cfg(windows)]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+static GATEWAY_REQ_SEQ: AtomicU64 = AtomicU64::new(1);
 
 pub const DEFAULT_GATEWAY_PORT: u16 = 24576;
 pub const MIN_CADENCE_SPM: f64 = 45.0;
@@ -44,6 +48,7 @@ pub struct MumuDiscovery {
     pub manager: Option<PathBuf>,
     pub adb: Option<PathBuf>,
     pub vm_index: u32,
+    pub gateway_port: u16,
     pub instances: Vec<MumuInstanceInfo>,
     pub selected: Option<MumuInstanceInfo>,
 }
@@ -51,15 +56,6 @@ pub struct MumuDiscovery {
 // ---------- Hidden Windows Command Helper ----------
 
 pub(crate) fn hidden_command(program: &Path) -> Command {
-    let mut cmd = Command::new(program);
-    #[cfg(windows)]
-    {
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    cmd
-}
-
-pub(crate) fn hidden_program(program: &str) -> Command {
     let mut cmd = Command::new(program);
     #[cfg(windows)]
     {
@@ -140,12 +136,16 @@ fn mumu_root_from_path(path: &Path) -> Option<PathBuf> {
     } else {
         path.to_path_buf()
     };
-    for _ in 0..4 {
+    for _ in 0..5 {
         if cur.is_dir() {
-            let has_marker = ["nx_main", "shell", "vms", "nx_device", "MuMuManager.exe"]
-                .iter()
-                .any(|sub| cur.join(sub).exists());
-            if has_marker {
+            let is_install_root = cur.join("nx_main").is_dir()
+                || cur.join("vms").is_dir()
+                || cur.join("nx_device").is_dir()
+                || cur.join("shell").join("MuMuManager.exe").is_file();
+            if is_install_root {
+                return Some(cur);
+            }
+            if cur.join("MuMuManager.exe").is_file() {
                 if let Some(name) = cur.file_name().and_then(|n| n.to_str()) {
                     if name.eq_ignore_ascii_case("nx_main") || name.eq_ignore_ascii_case("shell") {
                         if let Some(parent) = cur.parent() {
@@ -165,6 +165,129 @@ fn mumu_root_from_path(path: &Path) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+fn running_mumu_roots() -> Vec<PathBuf> {
+    use std::ffi::c_void;
+    use std::mem::{size_of, zeroed};
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const INVALID_HANDLE_VALUE: isize = -1;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; 260],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> isize;
+        fn Process32FirstW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: isize, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> isize;
+        fn QueryFullProcessImageNameW(
+            h_process: isize,
+            dw_flags: u32,
+            lp_exe_name: *mut u16,
+            lpdw_size: *mut u32,
+        ) -> i32;
+        fn CloseHandle(h_object: isize) -> i32;
+    }
+
+    let targets = [
+        "MuMuNxMain.exe",
+        "MuMuNxDevice.exe",
+        "MuMuPlayer.exe",
+        "MuMuManager.exe",
+    ];
+    let mut out = Vec::new();
+
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if snap == 0 || snap == INVALID_HANDLE_VALUE {
+            return out;
+        }
+        let mut entry: ProcessEntry32W = zeroed();
+        entry.dw_size = size_of::<ProcessEntry32W>() as u32;
+        if Process32FirstW(snap, &mut entry) != 0 {
+            loop {
+                let exe_len = entry
+                    .sz_exe_file
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(entry.sz_exe_file.len());
+                let exe_name = String::from_utf16_lossy(&entry.sz_exe_file[..exe_len]);
+                if targets.iter().any(|t| exe_name.eq_ignore_ascii_case(t)) {
+                    let proc_h =
+                        OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, entry.th32_process_id);
+                    if proc_h != 0 && proc_h != INVALID_HANDLE_VALUE {
+                        let mut buf = vec![0u16; 1024];
+                        let mut len = buf.len() as u32;
+                        if QueryFullProcessImageNameW(proc_h, 0, buf.as_mut_ptr(), &mut len) != 0
+                            && len > 0
+                        {
+                            let full = String::from_utf16_lossy(&buf[..len as usize]);
+                            let p = PathBuf::from(full);
+                            if let Some(root) = mumu_root_from_path(&p) {
+                                out.push(root);
+                            }
+                        }
+                        let _ = CloseHandle(proc_h);
+                    }
+                }
+                if Process32NextW(snap, &mut entry) == 0 {
+                    break;
+                }
+            }
+        }
+        let _ = CloseHandle(snap);
+    }
+
+    let _ = std::ptr::null::<c_void>();
+    out
+}
+
+#[cfg(not(windows))]
+fn running_mumu_roots() -> Vec<PathBuf> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn extract_reg_path_candidate(raw: &str, out: &mut Vec<PathBuf>) {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return;
+    }
+    let cleaned = if let Some(rest) = trimmed.strip_prefix('"') {
+        rest.split('"').next().unwrap_or("")
+    } else {
+        trimmed.split(',').next().unwrap_or("").trim()
+    };
+    let cleaned = cleaned.trim().trim_matches('"');
+    if cleaned.is_empty() {
+        return;
+    }
+    let p = PathBuf::from(cleaned);
+    if let Some(root) = mumu_root_from_path(&p) {
+        out.push(root);
+    } else if p.is_dir() {
+        out.push(p);
+    }
+}
+
 fn registry_mumu_roots() -> Vec<PathBuf> {
     #[cfg(not(windows))]
     {
@@ -172,43 +295,120 @@ fn registry_mumu_roots() -> Vec<PathBuf> {
     }
     #[cfg(windows)]
     {
-        let mut out = Vec::new();
-        let keys = [
-            r"HKLM\SOFTWARE\Netease\MuMuPlayer",
-            r"HKLM\SOFTWARE\WOW6432Node\Netease\MuMuPlayer",
-            r"HKCU\SOFTWARE\Netease\MuMuPlayer",
-            r"HKLM\SOFTWARE\Netease\MuMuPlayer-12.0",
-            r"HKLM\SOFTWARE\WOW6432Node\Netease\MuMuPlayer-12.0",
-            r"HKCU\SOFTWARE\Netease\MuMuPlayer-12.0",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
-            r"HKLM\SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
-            r"HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer",
-            r"HKCU\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
+        use std::ptr;
+
+        const HKEY_CURRENT_USER: isize = 0x8000_0001u32 as i32 as isize;
+        const HKEY_LOCAL_MACHINE: isize = 0x8000_0002u32 as i32 as isize;
+        const KEY_READ: u32 = 0x0002_0019;
+        const KEY_WOW64_64KEY: u32 = 0x0100;
+        const RRF_RT_REG_SZ_OR_EXPAND: u32 = 0x0000_0006;
+
+        #[link(name = "advapi32")]
+        extern "system" {
+            fn RegOpenKeyExW(
+                h_key: isize,
+                lp_sub_key: *const u16,
+                ul_options: u32,
+                sam_desired: u32,
+                phk_result: *mut isize,
+            ) -> i32;
+            fn RegGetValueW(
+                h_key: isize,
+                lp_sub_key: *const u16,
+                lp_value: *const u16,
+                dw_flags: u32,
+                pdw_type: *mut u32,
+                pv_data: *mut u8,
+                pcb_data: *mut u32,
+            ) -> i32;
+            fn RegCloseKey(h_key: isize) -> i32;
+        }
+
+        let to_wide = |s: &str| -> Vec<u16> { s.encode_utf16().chain(std::iter::once(0)).collect() };
+
+        let keys: &[(isize, &str)] = &[
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer"),
+            (HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer-12.0"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\WOW6432Node\Netease\MuMuPlayer-12.0"),
+            (HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer-12.0"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayer-5.0"),
+            (HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayer-5.0"),
+            (HKEY_LOCAL_MACHINE, r"SOFTWARE\Netease\MuMuPlayerGlobal-12.0"),
+            (HKEY_CURRENT_USER, r"SOFTWARE\Netease\MuMuPlayerGlobal-12.0"),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-5.0",
+            ),
+            (
+                HKEY_LOCAL_MACHINE,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer-12.0",
+            ),
+            (
+                HKEY_CURRENT_USER,
+                r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall\MuMuPlayer",
+            ),
         ];
-        for key in keys {
-            if let Ok(output) = hidden_program("reg").args(["query", key]).output() {
-                if output.status.success() {
-                    let text = String::from_utf8_lossy(&output.stdout);
-                    for line in text.lines() {
-                        let trimmed = line.trim();
-                        for vname in ["InstallDir", "InstallLocation", "DisplayIcon", "UninstallString"] {
-                            if trimmed.starts_with(vname) {
-                                if let Some(pos) = trimmed.find("REG_SZ") {
-                                    let raw = trimmed[pos + 6..].trim();
-                                    let cleaned = raw.trim_matches('"').split(',').next().unwrap_or("").trim().trim_matches('"');
-                                    if !cleaned.is_empty() {
-                                        let p = PathBuf::from(cleaned);
-                                        if let Some(root) = mumu_root_from_path(&p) {
-                                            out.push(root);
-                                        } else if p.is_dir() {
-                                            out.push(p);
-                                        }
-                                    }
-                                }
-                            }
+        let value_names = ["InstallDir", "InstallLocation", "DisplayIcon", "UninstallString"];
+        let mut out = Vec::new();
+
+        unsafe {
+            for &(hive, subkey) in keys {
+                let sub_w = to_wide(subkey);
+                let mut hkey: isize = 0;
+                if RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ | KEY_WOW64_64KEY, &mut hkey)
+                    != 0
+                    && RegOpenKeyExW(hive, sub_w.as_ptr(), 0, KEY_READ, &mut hkey) != 0
+                {
+                    continue;
+                }
+                for vname in value_names {
+                    let val_w = to_wide(vname);
+                    let mut cb_data: u32 = 0;
+                    let status = RegGetValueW(
+                        hkey,
+                        ptr::null(),
+                        val_w.as_ptr(),
+                        RRF_RT_REG_SZ_OR_EXPAND,
+                        ptr::null_mut(),
+                        ptr::null_mut(),
+                        &mut cb_data,
+                    );
+                    if status == 0 && cb_data >= 2 && cb_data <= 65_536 {
+                        let mut buf = vec![0u16; (cb_data as usize + 1) / 2];
+                        let mut actual_bytes = (buf.len() * 2) as u32;
+                        if RegGetValueW(
+                            hkey,
+                            ptr::null(),
+                            val_w.as_ptr(),
+                            RRF_RT_REG_SZ_OR_EXPAND,
+                            ptr::null_mut(),
+                            buf.as_mut_ptr() as *mut u8,
+                            &mut actual_bytes,
+                        ) == 0
+                        {
+                            let wide_len = (actual_bytes as usize / 2).min(buf.len());
+                            let raw = String::from_utf16_lossy(&buf[..wide_len])
+                                .trim_end_matches('\0')
+                                .to_string();
+                            extract_reg_path_candidate(&raw, &mut out);
                         }
                     }
                 }
+                let _ = RegCloseKey(hkey);
             }
         }
         out
@@ -237,12 +437,15 @@ pub fn candidate_mumu_roots() -> Vec<PathBuf> {
         }
     }
 
+    raw_roots.extend(running_mumu_roots());
     raw_roots.extend(registry_mumu_roots());
 
-    let drives = ["C:", "D:", "E:", "F:", "G:"];
+    let drives = ["C:", "D:", "F:", "G:"];
     let subs = [
         r"\Program Files\NetEase\MuMu",
         r"\Program Files\Netease\MuMuPlayer-12.0",
+        r"\Program Files\Netease\MuMuPlayer",
+        r"\Program Files\Netease\MuMuPlayer-5.0",
         r"\Program Files\Netease\MuMu Player 12",
         r"\Program Files\MuMuPlayer-12.0",
         r"\Program Files (x86)\Netease\MuMuPlayer-12.0",
@@ -250,12 +453,20 @@ pub fn candidate_mumu_roots() -> Vec<PathBuf> {
         r"\MuMuPlayer-12.0",
         r"\MuMu Player 12",
         r"\Netease\MuMu",
+        r"\Netease\MuMuPlayer",
         r"\Netease\MuMuPlayer-12.0",
         r"\MuMu",
     ];
     for drive in drives {
         for sub in subs {
             raw_roots.push(PathBuf::from(format!("{drive}{sub}")));
+        }
+    }
+    if let Ok(local_app) = std::env::var("LOCALAPPDATA") {
+        if !local_app.trim().is_empty() {
+            let base = PathBuf::from(local_app.trim());
+            raw_roots.push(base.join("Netease").join("MuMuPlayer-12.0"));
+            raw_roots.push(base.join("Netease").join("MuMu"));
         }
     }
 
@@ -496,6 +707,56 @@ pub fn select_preferred_instance(
     fallback.first().copied().cloned()
 }
 
+pub fn parse_gateway_port_from_vm_config(raw: &str) -> Option<u16> {
+    let val: serde_json::Value = serde_json::from_str(raw).ok()?;
+    let port = json_u16(val.pointer("/vm/nat/port_forward/gateway/host_port"))?;
+    if port > 0 {
+        Some(port)
+    } else {
+        None
+    }
+}
+
+pub fn discover_gateway_port(roots: &[PathBuf], vm_index: u32) -> u16 {
+    if let Ok(env_port) = std::env::var("MUMU_GATEWAY_PORT") {
+        if let Ok(p) = env_port.trim().parse::<u16>() {
+            if p > 0 {
+                return p;
+            }
+        }
+    }
+    let suffix = format!("-{vm_index}");
+    for root in roots {
+        let vms_dir = root.join("vms");
+        if !vms_dir.is_dir() {
+            continue;
+        }
+        if let Ok(entries) = std::fs::read_dir(&vms_dir) {
+            let mut dirs: Vec<PathBuf> = entries
+                .filter_map(|e| e.ok().map(|x| x.path()))
+                .filter(|p| {
+                    p.is_dir()
+                        && p.file_name()
+                            .and_then(|n| n.to_str())
+                            .map_or(false, |name| name.ends_with(&suffix))
+                })
+                .collect();
+            dirs.sort();
+            for vm_dir in dirs {
+                let cfg_path = vm_dir.join("configs").join("vm_config.json");
+                if cfg_path.is_file() {
+                    if let Ok(raw) = std::fs::read_to_string(&cfg_path) {
+                        if let Some(port) = parse_gateway_port_from_vm_config(&raw) {
+                            return port;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    DEFAULT_GATEWAY_PORT
+}
+
 pub fn discover_mumu(prefer_android_version: &str) -> MumuDiscovery {
     let explicit_env = std::env::var("MUMU_VM_INDEX")
         .ok()
@@ -527,14 +788,149 @@ pub fn discover_mumu(prefer_android_version: &str) -> MumuDiscovery {
         .map(|s| s.index)
         .or(explicit_env)
         .unwrap_or(0);
+    let gateway_port = discover_gateway_port(&search_roots, vm_index);
 
     MumuDiscovery {
         manager,
         adb,
         vm_index,
+        gateway_port,
         instances,
         selected,
     }
+}
+
+// ---------- Local HTTP Gateway Helper (Pure Sync, Zero Tokio, Zero Proxy) ----------
+
+fn find_header_end(buf: &[u8]) -> Option<(usize, usize)> {
+    if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        return Some((pos, pos + 4));
+    }
+    if let Some(pos) = buf.windows(2).position(|w| w == b"\n\n") {
+        return Some((pos, pos + 2));
+    }
+    None
+}
+
+fn check_gateway_json_errcode(body: &str, context: &str) -> Result<serde_json::Value, String> {
+    let trimmed = body.trim();
+    if trimmed.is_empty() {
+        return Ok(serde_json::Value::Null);
+    }
+    let val: serde_json::Value =
+        serde_json::from_str(trimmed).map_err(|e| format!("{context} 响应非 JSON: {e}"))?;
+    if let Some(errcode) = val.get("errcode").and_then(|v| v.as_i64()) {
+        if errcode != 0 {
+            let msg = val
+                .get("errmsg")
+                .or_else(|| val.get("message"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("");
+            return Err(format!("{context} 返回错误 errcode={errcode} {msg}").trim().to_string());
+        }
+    }
+    Ok(val)
+}
+
+pub(crate) fn post_gateway_window_at(
+    port: u16,
+    action: &str,
+    params: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    if port == 0 {
+        return Err("网关端口无效 (0)".to_string());
+    }
+    let seq = GATEWAY_REQ_SEQ.fetch_add(1, Ordering::Relaxed);
+    let payload = serde_json::json!({
+        "id": seq.to_string(),
+        "action": action,
+        "params": params,
+    });
+    let body_bytes =
+        serde_json::to_vec(&payload).map_err(|e| format!("序列化网关请求失败: {e}"))?;
+
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let timeout = Duration::from_millis(1200);
+    let mut stream = TcpStream::connect_timeout(&addr, timeout)
+        .map_err(|e| format!("连接 MuMu 网关 127.0.0.1:{port} 失败: {e}"))?;
+    let _ = stream.set_read_timeout(Some(timeout));
+    let _ = stream.set_write_timeout(Some(timeout));
+
+    let header = format!(
+        "POST /player/window HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body_bytes.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .and_then(|_| stream.write_all(&body_bytes))
+        .and_then(|_| stream.flush())
+        .map_err(|e| format!("发送 MuMu 网关请求失败: {e}"))?;
+
+    let mut raw = Vec::with_capacity(512);
+    let mut tmp = [0u8; 2048];
+    let mut header_end: Option<(usize, usize)> = None;
+    let mut content_length: Option<usize> = None;
+
+    loop {
+        match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&tmp[..n]);
+                if header_end.is_none() {
+                    if let Some((h_end, b_start)) = find_header_end(&raw) {
+                        header_end = Some((h_end, b_start));
+                        let head_str = String::from_utf8_lossy(&raw[..h_end]);
+                        for line in head_str.lines().skip(1) {
+                            if let Some((k, v)) = line.split_once(':') {
+                                if k.trim().eq_ignore_ascii_case("content-length") {
+                                    content_length = v.trim().parse::<usize>().ok();
+                                }
+                            }
+                        }
+                    }
+                }
+                if let (Some((_, b_start)), Some(cl)) = (header_end, content_length) {
+                    if raw.len().saturating_sub(b_start) >= cl {
+                        break;
+                    }
+                }
+                if raw.len() > 256 * 1024 {
+                    break;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {
+                if let (Some((_, b_start)), Some(cl)) = (header_end, content_length) {
+                    if raw.len().saturating_sub(b_start) >= cl {
+                        break;
+                    }
+                }
+                return Err(format!("读取 MuMu 网关响应超时: {e}"));
+            }
+            Err(e) => return Err(format!("读取 MuMu 网关响应失败: {e}")),
+        }
+    }
+
+    let (h_end, b_start) =
+        header_end.ok_or_else(|| "MuMu 网关返回格式无效（缺少 HTTP 响应头）".to_string())?;
+    let head_str = String::from_utf8_lossy(&raw[..h_end]);
+    let status_line = head_str.lines().next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())
+        .unwrap_or(0);
+    if status_code != 200 {
+        return Err(format!("MuMu 网关 HTTP 状态异常: {status_line}"));
+    }
+
+    let body_slice = if let Some(cl) = content_length {
+        let end = (b_start + cl).min(raw.len());
+        &raw[b_start..end]
+    } else {
+        &raw[b_start..]
+    };
+    let body_str = String::from_utf8_lossy(body_slice);
+    check_gateway_json_errcode(&body_str, "MuMu 网关")
 }
 
 // ---------- MumuClient ----------
@@ -542,6 +938,7 @@ pub fn discover_mumu(prefer_android_version: &str) -> MumuDiscovery {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MumuClient {
     pub vm_index: u32,
+    pub gateway_port: u16,
     pub manager_path: Option<PathBuf>,
     pub adb_path: Option<PathBuf>,
     pub serial: String,
@@ -560,6 +957,11 @@ impl MumuClient {
             .unwrap_or_else(|| format!("127.0.0.1:{}", 16384 + disc.vm_index * 32));
         Self {
             vm_index: disc.vm_index,
+            gateway_port: if disc.gateway_port > 0 {
+                disc.gateway_port
+            } else {
+                DEFAULT_GATEWAY_PORT
+            },
             manager_path: disc.manager.clone(),
             adb_path: disc.adb.clone(),
             serial,
@@ -661,6 +1063,30 @@ impl MumuClient {
             }
         }
 
+        let query_state = |serial: &str| -> Result<Option<String>, String> {
+            let devs_out = hidden_command(&adb)
+                .args(["devices"])
+                .output()
+                .map_err(|e| format!("执行 adb devices 失败: {e}"))?;
+            let (devs_stdout, _) = decode_output(&devs_out);
+            for line in devs_stdout.lines() {
+                let mut parts = line.split_whitespace();
+                if let (Some(s), Some(st)) = (parts.next(), parts.next()) {
+                    if s == serial {
+                        return Ok(Some(st.to_string()));
+                    }
+                }
+            }
+            Ok(None)
+        };
+
+        // Only disconnect the exact target serial if it is currently stuck in `offline` state.
+        if query_state(&target_serial)?.as_deref() == Some("offline") {
+            let _ = hidden_command(&adb)
+                .args(["disconnect", &target_serial])
+                .output();
+        }
+
         let conn_out = hidden_command(&adb)
             .args(["connect", &target_serial])
             .output()
@@ -674,19 +1100,23 @@ impl MumuClient {
             ));
         }
 
-        let devs_out = hidden_command(&adb)
-            .args(["devices"])
-            .output()
-            .map_err(|e| format!("执行 adb devices 失败: {e}"))?;
-        let (devs_stdout, _) = decode_output(&devs_out);
-        let online = devs_stdout.lines().any(|line| {
-            let mut parts = line.split_whitespace();
-            matches!((parts.next(), parts.next()), (Some(s), Some("device")) if s == target_serial)
-        });
-        if !online {
+        let mut dev_state = query_state(&target_serial)?;
+        if dev_state.as_deref() == Some("offline") {
+            let _ = hidden_command(&adb)
+                .args(["disconnect", &target_serial])
+                .output();
+            thread::sleep(Duration::from_millis(150));
+            let _ = hidden_command(&adb)
+                .args(["connect", &target_serial])
+                .output();
+            dev_state = query_state(&target_serial)?;
+        }
+
+        if dev_state.as_deref() != Some("device") {
             return Err(format!("ADB 设备 {target_serial} 未就绪（offline 或未连接）"));
         }
         self.serial = target_serial.clone();
+        let _ = self.ensure_gps_enabled();
         Ok(target_serial)
     }
 
@@ -706,12 +1136,15 @@ impl MumuClient {
         let (mut stdout, mut stderr) = decode_output(&out);
         let combined_lower = format!("{stdout}{stderr}").to_ascii_lowercase();
         if !out.status.success()
+            && !self.serial.trim().is_empty()
             && (combined_lower.contains("not found")
                 || combined_lower.contains("offline")
                 || combined_lower.contains("closed")
                 || combined_lower.contains("cannot connect"))
         {
-            let _ = hidden_command(adb).args(["disconnect", &self.serial]).output();
+            if combined_lower.contains("offline") {
+                let _ = hidden_command(adb).args(["disconnect", &self.serial]).output();
+            }
             let _ = hidden_command(adb).args(["connect", &self.serial]).output();
             out = run_once()?;
             (stdout, stderr) = decode_output(&out);
@@ -749,48 +1182,80 @@ impl MumuClient {
         Ok(out.stdout)
     }
 
+    pub fn post_gateway_window(
+        &self,
+        action: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value, String> {
+        let port = if self.gateway_port > 0 {
+            self.gateway_port
+        } else {
+            DEFAULT_GATEWAY_PORT
+        };
+        post_gateway_window_at(port, action, params)
+    }
+
     pub fn set_wgs84(&self, lat: f64, lon: f64) -> Result<(), String> {
         let (out_lat, out_lon) = self.convert_wgs84_for_mumu(lat, lon)?;
-        let idx_str = self.vm_index.to_string();
-        let coords = format!("{out_lon:.7},{out_lat:.7}");
-        let sim_res = self.run_manager(&[
-            "simulation",
-            "-v",
-            &idx_str,
-            "-c",
+        let gw_res = self.post_gateway_window(
             "location",
-            "-l",
-            &coords,
-        ]);
-        if sim_res.is_ok() {
+            serde_json::json!({
+                "address": "",
+                "latitude": out_lat,
+                "longitude": out_lon,
+            }),
+        );
+        if gw_res.is_ok() {
             return Ok(());
         }
+
+        let idx_str = self.vm_index.to_string();
         let lon_str = format!("{out_lon:.7}");
         let lat_str = format!("{out_lat:.7}");
-        self.run_manager(&[
-            "control",
-            "-v",
-            &idx_str,
-            "tool",
-            "location",
-            "--longitude",
-            &lon_str,
-            "--latitude",
-            &lat_str,
-        ])
-        .map(|_| ())
-        .or(sim_res.map(|_| ()))
+        let mgr_res = self
+            .run_manager(&[
+                "control",
+                "-v",
+                &idx_str,
+                "tool",
+                "location",
+                "--longitude",
+                &lon_str,
+                "--latitude",
+                &lat_str,
+            ])
+            .and_then(|stdout| check_gateway_json_errcode(&stdout, "MuMuManager location").map(|_| ()));
+
+        match (gw_res, mgr_res) {
+            (_, Ok(())) => Ok(()),
+            (Err(gw_err), Err(mgr_err)) => Err(format!(
+                "注入定位失败（HTTP 网关: {gw_err}；命令行回退: {mgr_err}）"
+            )),
+            (Ok(_), Err(_)) => Ok(()),
+        }
     }
 
     pub fn shake(&self) -> Result<(), String> {
-        let idx_str = self.vm_index.to_string();
-        let sim_res = self.run_manager(&["simulation", "-v", &idx_str, "-c", "shake"]);
-        if sim_res.is_ok() {
+        let gw_res = self.post_gateway_window(
+            "tool_click",
+            serde_json::json!({ "type": "shake" }),
+        );
+        if gw_res.is_ok() {
             return Ok(());
         }
-        self.run_manager(&["control", "-v", &idx_str, "tool", "func", "--name", "shake"])
-            .map(|_| ())
-            .or(sim_res.map(|_| ()))
+
+        let idx_str = self.vm_index.to_string();
+        let mgr_res = self
+            .run_manager(&["control", "-v", &idx_str, "tool", "func", "--name", "shake"])
+            .and_then(|stdout| check_gateway_json_errcode(&stdout, "MuMuManager shake").map(|_| ()));
+
+        match (gw_res, mgr_res) {
+            (_, Ok(())) => Ok(()),
+            (Err(gw_err), Err(mgr_err)) => Err(format!(
+                "触发摇晃失败（HTTP 网关: {gw_err}；命令行回退: {mgr_err}）"
+            )),
+            (Ok(_), Err(_)) => Ok(()),
+        }
     }
 
     pub fn location_enabled(&self) -> Result<bool, String> {
@@ -1077,6 +1542,7 @@ mod tests {
     fn convert_wgs84_applies_offset_before_coord_transform() {
         let mut client = MumuClient {
             vm_index: 0,
+            gateway_port: DEFAULT_GATEWAY_PORT,
             manager_path: None,
             adb_path: None,
             serial: "127.0.0.1:16384".to_string(),
@@ -1129,6 +1595,7 @@ mod tests {
     fn step_feeder_cadence_and_lifecycle() {
         let client = MumuClient {
             vm_index: 0,
+            gateway_port: DEFAULT_GATEWAY_PORT,
             manager_path: None,
             adb_path: None,
             serial: "127.0.0.1:16384".to_string(),
@@ -1160,5 +1627,126 @@ mod tests {
         feeder.stop();
         assert!(!feeder.is_active());
         assert_eq!(feeder.steps(), 0);
+    }
+
+    #[test]
+    fn discover_gateway_port_reads_vm_config_and_falls_back_to_24576() {
+        let tmp = std::env::temp_dir().join(format!(
+            "lepao_mumu_vmcfg_{}_{}",
+            std::process::id(),
+            chrono::Local::now().timestamp_nanos_opt().unwrap_or(0)
+        ));
+        let vm_cfg_dir = tmp.join("vms").join("MuMuPlayer-12.0-0").join("configs");
+        std::fs::create_dir_all(&vm_cfg_dir).unwrap();
+        std::fs::write(
+            vm_cfg_dir.join("vm_config.json"),
+            r#"{"vm":{"nat":{"port_forward":{"gateway":{"host_port":24999}}}}}"#,
+        )
+        .unwrap();
+
+        assert_eq!(discover_gateway_port(&[tmp.clone()], 0), 24999);
+        assert_eq!(discover_gateway_port(&[tmp.clone()], 1), DEFAULT_GATEWAY_PORT);
+
+        // Also verify mumu_root_from_path resolves nx_device/12.0/shell/MuMuNxDevice.exe to install root
+        let nx_main = tmp.join("nx_main");
+        let nx_shell = tmp.join("nx_device").join("12.0").join("shell");
+        std::fs::create_dir_all(&nx_main).unwrap();
+        std::fs::create_dir_all(&nx_shell).unwrap();
+        let fake_exe = nx_shell.join("MuMuNxDevice.exe");
+        std::fs::write(&fake_exe, b"").unwrap();
+        assert_eq!(mumu_root_from_path(&fake_exe).as_deref(), Some(tmp.as_path()));
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn http_gateway_mock_server_handles_location_shake_and_errcode() {
+        use std::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock gateway");
+        let port = listener.local_addr().unwrap().port();
+        let captured = Arc::new(Mutex::new(Vec::<serde_json::Value>::new()));
+        let captured_srv = Arc::clone(&captured);
+
+        let srv = thread::spawn(move || {
+            for idx in 0..3 {
+                let (mut sock, _) = listener.accept().unwrap();
+                let mut raw = Vec::new();
+                let mut tmp = [0u8; 2048];
+                let mut body_start = None;
+                let mut content_len = 0usize;
+                loop {
+                    let n = sock.read(&mut tmp).unwrap();
+                    if n == 0 {
+                        break;
+                    }
+                    raw.extend_from_slice(&tmp[..n]);
+                    if body_start.is_none() {
+                        if let Some((_, b)) = find_header_end(&raw) {
+                            body_start = Some(b);
+                            let head = String::from_utf8_lossy(&raw[..b]);
+                            for line in head.lines() {
+                                if let Some((k, v)) = line.split_once(':') {
+                                    if k.trim().eq_ignore_ascii_case("content-length") {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(b) = body_start {
+                        if raw.len().saturating_sub(b) >= content_len {
+                            break;
+                        }
+                    }
+                }
+                let b = body_start.expect("header end");
+                let json_body: serde_json::Value =
+                    serde_json::from_slice(&raw[b..b + content_len]).expect("valid json payload");
+                let id_str = json_body["id"].as_str().unwrap_or("1").to_string();
+                captured_srv.lock().unwrap().push(json_body);
+
+                let resp_json = if idx < 2 {
+                    format!(r#"{{"id":"{id_str}","errcode":0,"message":"OK"}}"#)
+                } else {
+                    format!(r#"{{"id":"{id_str}","errcode":500,"errmsg":"mock fail"}}"#)
+                };
+                let http_resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    resp_json.len(),
+                    resp_json
+                );
+                sock.write_all(http_resp.as_bytes()).unwrap();
+            }
+        });
+
+        let client = MumuClient {
+            vm_index: 0,
+            gateway_port: port,
+            manager_path: None,
+            adb_path: None,
+            serial: "127.0.0.1:16384".to_string(),
+            mumu_coord: "bd09".to_string(),
+            offset_north_m: 0.0,
+            offset_east_m: 0.0,
+        };
+
+        // 1. set_wgs84 -> action="location", BD-09 coordinates
+        client.set_wgs84(39.9042, 116.4074).expect("gateway location ok");
+        // 2. shake -> action="tool_click", params.type="shake"
+        client.shake().expect("gateway shake ok");
+        // 3. errcode != 0 -> returns Err (and fallback manager_path=None reports clear error)
+        let err = client.shake().unwrap_err();
+        assert!(err.contains("errcode=500"));
+
+        srv.join().unwrap();
+        let reqs = captured.lock().unwrap();
+        assert_eq!(reqs.len(), 3);
+        assert_eq!(reqs[0]["action"], "location");
+        let (exp_lon, exp_lat) = wgs84_to_bd09(116.4074, 39.9042);
+        assert!((reqs[0]["params"]["latitude"].as_f64().unwrap() - exp_lat).abs() < 1e-8);
+        assert!((reqs[0]["params"]["longitude"].as_f64().unwrap() - exp_lon).abs() < 1e-8);
+        assert_eq!(reqs[1]["action"], "tool_click");
+        assert_eq!(reqs[1]["params"]["type"], "shake");
     }
 }

@@ -55,7 +55,7 @@ export function PaceSparkline({
     const padTop = 6;
     const padBot = 6;
     const yMin = Math.max(180, fastS - 28);
-    const yMax = Math.min(540, slowS + 28);
+    const yMax = Math.min(680, slowS + 28);
     const span = Math.max(20, yMax - yMin);
     const mapY = (paceS: number) => {
       // Faster pace (lower seconds) sits higher on the sparkline

@@ -1,6 +1,6 @@
 [package]
 name = "schoolrun-killer"
-version = "1.0.0"
+version = "1.0.1"
 description = "SchoolRun Killer — Universal Zero-Python Rust + Tauri v2 + Sotto desktop workbench for multi-app campus running & MuMu12 anti-emulator hardening"
 authors = ["WENlink106795"]
 license = "MIT"

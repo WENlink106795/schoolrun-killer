@@ -297,6 +297,9 @@ export function LeftRail({
           type="button"
           className={`nav-item ${activeTab === 'plan' ? 'is-active' : ''}`}
           onClick={() => onChangeTab('plan')}
+          data-tip-title="路线规划模式"
+          data-tip="在地图上左键点选校园道路生成跑步轨迹，配置折线闭合 / 单路往返 / 6点操场与道路吸附参数。"
+          data-tip-kbd="Ctrl+1"
         >
           <span className="nav-icon">
             <Route size={15} />
@@ -308,6 +311,9 @@ export function LeftRail({
           type="button"
           className={`nav-item ${activeTab === 'run' ? 'is-active' : ''}`}
           onClick={() => onChangeTab('run')}
+          data-tip-title="摇杆巡航与拟人配速"
+          data-tip="实时调节多层随机配速区间、步态波形、急弯减速，或用 360° 浮层摇杆与 WASD 键手动接管方向。"
+          data-tip-kbd="Ctrl+2"
         >
           <span className="nav-icon">
             <Gamepad2 size={15} />
@@ -319,6 +325,9 @@ export function LeftRail({
           type="button"
           className={`nav-item ${activeTab === 'system' ? 'is-active' : ''}`}
           onClick={() => onChangeTab('system')}
+          data-tip-title="目标软件与反模拟器加固"
+          data-tip="切换 8 款高校校园跑软件或自定义包名，执行 10 项反检测体检、一键伪装加固、一键装 MuMu12 与联网装乐跑 4.3.1。"
+          data-tip-kbd="Ctrl+3"
         >
           <span className="nav-icon">
             <Settings2 size={15} />
@@ -343,7 +352,8 @@ export function LeftRail({
             className="btn btn-soft btn-xs"
             disabled={locatingGps}
             onClick={onLocateUserGps}
-            title="自动获取 Windows 系统 GPS / MuMu 定位 / 网络定位"
+            data-tip-title="自动三级 GPS 定位"
+            data-tip="依次尝试 Windows 系统定位服务 → MuMu12 实时虚拟定位 → 网络 IP 粗定位，快速飞移到你当前所在城市或校区。"
           >
             {locatingGps ? <Loader2 size={11} className="spin" /> : <LocateFixed size={11} />}
             {locatingGps ? '定位中...' : 'GPS 定位'}
@@ -352,7 +362,8 @@ export function LeftRail({
             type="button"
             className="btn btn-secondary btn-xs"
             onClick={onReadMumuGps}
-            title="从 MuMu12 读取当前虚拟定位"
+            data-tip-title="读取模拟器当前坐标"
+            data-tip="从已连接的 MuMu12 模拟器读取当前 GPS 坐标并跳转地图视野。"
           >
             <Navigation size={11} />
             读取 MuMu
@@ -369,7 +380,8 @@ export function LeftRail({
               className="select region-select"
               value={provName}
               onChange={(e) => handleSelectProvince(e.target.value)}
-              title="选择省份或直辖市"
+              data-tip-title="1. 选择省份 / 直辖市"
+              data-tip="离线内置全国 35 个省级行政区，选中后地图自动平滑缩放至省级视野 (Z7)。"
             >
               <option value="">省份</option>
               {CHINA_REGIONS.map((p) => (
@@ -383,7 +395,8 @@ export function LeftRail({
               value={cityName}
               disabled={!selectedProvince || cities.length === 0}
               onChange={(e) => handleSelectCity(e.target.value)}
-              title="选择城市"
+              data-tip-title="2. 选择地级市"
+              data-tip="选中城市后地图自动缩放至城市视野 (Z11)，并将下方地名搜索锁定在该市范围。"
             >
               <option value="">城市</option>
               {cities.map((c) => (
@@ -397,7 +410,8 @@ export function LeftRail({
               value={distName}
               disabled={!selectedCity || districts.length === 0}
               onChange={(e) => handleSelectDistrict(e.target.value)}
-              title="选择区或县"
+              data-tip-title="3. 选择区 / 县"
+              data-tip="覆盖全国 3,341 个区县，选中后直达区县级视野 (Z14)，方便快速找到大学城与校区操场。"
             >
               <option value="">区县</option>
               {districts.map((d) => (
@@ -465,7 +479,9 @@ export function LeftRail({
             className="icon-btn"
             onClick={() => void handleSearch()}
             disabled={searching}
-            title="搜索地名或直接跳转到坐标"
+            data-tip-title="多源智能地名检索"
+            data-tip="支持搜索大学、校区、田径场名称，也支持直接输入「纬度, 经度」回车秒跳（自动识别系统代理与离线行政区）。"
+            data-tip-kbd="Enter"
           >
             {searching ? <Loader2 size={13} className="spin" /> : <Search size={13} />}
           </button>
@@ -570,6 +586,8 @@ export function LeftRail({
             type="button"
             className="btn btn-ghost btn-xs"
             onClick={() => (spotFormOpen ? closeSpotForm() : openAddSpotForm())}
+            data-tip-title="添加自定义常用地点"
+            data-tip="将本校操场入口、宿舍楼或打卡点存为自定义书签，支持地图点选拾取坐标，后续双击即可瞬移设起点。"
           >
             <Plus size={11} />
             {spotFormOpen ? '收起' : '添加地点'}
@@ -725,7 +743,8 @@ export function LeftRail({
               onSavePreset(presetName.trim() || `路线 ${presets.length + 1}`);
               setPresetName('');
             }}
-            title="保存当前路线为预设"
+            data-tip-title="保存当前路线到预设库"
+            data-tip="把地图上画好的控制点与贴路轨迹保存在本地预设库，下次打开一键载入即可直接起跑。"
           >
             <Save size={11} />
             存
@@ -784,7 +803,9 @@ export function LeftRail({
                 style={{ width: 24, height: 24 }}
                 disabled={!route.canUndo}
                 onClick={onUndo}
-                title="撤销 (Ctrl+Z)"
+                data-tip-title="撤销上一步路线编辑"
+                data-tip="回退刚才添加、移动或删除的控制点操作。"
+                data-tip-kbd="Ctrl+Z"
               >
                 <Undo2 size={12} />
               </button>
@@ -794,7 +815,9 @@ export function LeftRail({
                 style={{ width: 24, height: 24 }}
                 disabled={!route.canRedo}
                 onClick={onRedo}
-                title="重做 (Ctrl+Y)"
+                data-tip-title="重做路线编辑"
+                data-tip="恢复刚刚撤销的控制点修改。"
+                data-tip-kbd="Ctrl+Y"
               >
                 <Redo2 size={12} />
               </button>
@@ -841,7 +864,8 @@ export function LeftRail({
                         className={`btn btn-xs ${segSnapped ? 'btn-soft' : 'btn-secondary'}`}
                         style={{ padding: '0 6px', height: 22, fontSize: '0.63rem' }}
                         onClick={() => onToggleSegSnap(idx)}
-                        title="切换该段「道路吸附 / 直线」"
+                        data-tip-title={`第 ${idx + 1} 段连接方式：${segSnapped ? '贴路吸附' : '直线直连'}`}
+                        data-tip="若某段校园内部通道无路网导致吸附绕远（地图呈橙色虚线），点击此按钮可将该段单独改为直线通过。"
                       >
                         {segSnapped ? <Link2 size={10} /> : <Unlink2 size={10} />}
                         {segSnapped ? '吸附' : '直线'}

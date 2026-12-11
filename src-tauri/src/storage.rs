@@ -139,7 +139,7 @@ fn parse_windows_proxy_server(raw: &str) -> Option<String> {
 }
 
 #[cfg(windows)]
-fn detect_system_proxy_url() -> Option<String> {
+pub(crate) fn detect_system_proxy_url() -> Option<String> {
     // 1. Respect explicit process environment variables first.
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(val) = std::env::var(key) {
@@ -210,7 +210,7 @@ fn detect_system_proxy_url() -> Option<String> {
 }
 
 #[cfg(not(windows))]
-fn detect_system_proxy_url() -> Option<String> {
+pub(crate) fn detect_system_proxy_url() -> Option<String> {
     for key in ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"] {
         if let Ok(val) = std::env::var(key) {
             if let Some(parsed) = parse_windows_proxy_server(&val) {

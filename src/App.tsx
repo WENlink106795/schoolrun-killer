@@ -1,5 +1,11 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import { api } from './api';
+import {
+  ContextualPromptModal,
+  GuideModal,
+  type ContextualPromptKind,
+} from './components/GuideModal';
+import { HoverTipOverlay } from './components/HoverTipOverlay';
 import { LeftRail } from './components/LeftRail';
 import { MapWorkbench } from './components/MapWorkbench';
 import { RightRail } from './components/RightRail';
@@ -47,6 +53,21 @@ export default function App() {
   const [busyAction, setBusyAction] = useState<string | null>(null);
   const [customAppOpen, setCustomAppOpen] = useState(false);
   const [installedPackages, setInstalledPackages] = useState<string[]>([]);
+  const [hideCursorOnTip, setHideCursorOnTip] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('sotto.hideCursorOnTip') !== '0';
+    } catch {
+      return true;
+    }
+  });
+  const [guideOpen, setGuideOpen] = useState<boolean>(() => {
+    try {
+      return window.localStorage.getItem('sotto.guideSeen.sr101') !== '1';
+    } catch {
+      return false;
+    }
+  });
+  const [contextPrompt, setContextPrompt] = useState<ContextualPromptKind | null>(null);
   const [focusRequest, setFocusRequest] = useState<{
     target: LatLon;
     zoom?: number;
@@ -153,9 +174,35 @@ export default function App() {
     });
   }, []);
 
+  const handleToggleHideCursorOnTip = useCallback((next: boolean) => {
+    setHideCursorOnTip(next);
+    try {
+      window.localStorage.setItem('sotto.hideCursorOnTip', next ? '1' : '0');
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
+  const handleCloseGuide = useCallback(() => {
+    setGuideOpen(false);
+    try {
+      window.localStorage.setItem('sotto.guideSeen.sr101', '1');
+    } catch {
+      // Ignore storage error
+    }
+  }, []);
+
   const handleEmergencyStop = useCallback(() => {
-    void api.emergency_stop().then(applyTick);
-  }, [applyTick]);
+    void api.emergency_stop().then((tick) => {
+      applyTick(tick);
+      if (tick.distanceKm * 1000 > 5 || tick.hasCheckpoint) {
+        showToast(
+          'info',
+          '已紧急停表并锁死当前断点！现在可直接拖动地图控制点改线，点「继续沿路巡航」将原地平滑归队。'
+        );
+      }
+    });
+  }, [applyTick, showToast]);
 
   // Global keyboard shortcuts (Ctrl+1/2/3, Ctrl+Z/Y, Space emergency stop, WASD in run mode)
   useEffect(() => {
@@ -172,6 +219,16 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'F1') {
+        e.preventDefault();
+        setGuideOpen((v) => !v);
+        return;
+      }
+      if (e.key === 'Escape' && guideOpen) {
+        e.preventDefault();
+        handleCloseGuide();
+        return;
+      }
       if (e.ctrlKey && e.key === '1') {
         e.preventDefault();
         setActiveTab('plan');
@@ -236,7 +293,7 @@ export default function App() {
       window.removeEventListener('keydown', onKeyDown);
       window.removeEventListener('keyup', onKeyUp);
     };
-  }, [activeTab, applyRoute, handleEmergencyStop]);
+  }, [activeTab, applyRoute, guideOpen, handleCloseGuide, handleEmergencyStop]);
 
   const handleConfirmStartHere = useCallback(() => {
     if (!app) return;
@@ -349,6 +406,7 @@ export default function App() {
             .then(applyTick)
             .finally(() => setReconnecting(false));
         }}
+        onOpenGuide={() => setGuideOpen(true)}
       />
 
       <main className="app-body">
@@ -526,10 +584,13 @@ export default function App() {
           activeTab={activeTab}
           app={app}
           followRunner={app.uiPrefs.followRunner}
+          hideCursorOnTip={hideCursorOnTip}
           preflight={preflight}
           busyAction={busyAction}
           customAppOpen={customAppOpen}
           installedPackages={installedPackages}
+          onToggleHideCursorOnTip={handleToggleHideCursorOnTip}
+          onOpenGuide={() => setGuideOpen(true)}
           onToggleCustomAppForm={setCustomAppOpen}
           onSelectTargetApp={handleSelectTargetApp}
           onUpsertCustomApp={(input: CustomAppInput) => {
@@ -632,6 +693,14 @@ export default function App() {
             void api.route_export_dialog();
           }}
           onStartCruise={(restart) => {
+            if (app.route.waypoints.length < 2) {
+              setContextPrompt({ kind: 'empty-route' });
+              return;
+            }
+            if (!app.tick.simMode && !app.tick.mumu.connected) {
+              setContextPrompt({ kind: 'offline-cruise', restart });
+              return;
+            }
             void api.start_route_cruise({ restart }).then(applyTick);
           }}
           onClearCheckpoint={() => {
@@ -708,15 +777,62 @@ export default function App() {
           }}
           onProvisionMumu12={() => {
             setBusyAction('mumu12');
-            void api.provision_mumu12().finally(() => setBusyAction(null));
+            setContextPrompt({ kind: 'provision', target: 'mumu12', status: 'running' });
+            void api
+              .provision_mumu12()
+              .then((res) => {
+                setContextPrompt((prev) =>
+                  prev && prev.kind === 'provision' && prev.target === 'mumu12'
+                    ? { ...prev, status: res.ok ? 'ok' : 'error', summary: res.detail }
+                    : prev
+                );
+                showToast(res.ok ? 'success' : 'warn', res.detail);
+                return api.get_tick_state().then(applyTick);
+              })
+              .catch((err: unknown) => {
+                const msg = typeof err === 'string' ? err : '配置 MuMu12 异常';
+                setContextPrompt((prev) =>
+                  prev && prev.kind === 'provision' && prev.target === 'mumu12'
+                    ? { ...prev, status: 'error', summary: msg }
+                    : prev
+                );
+                showToast('warn', msg);
+              })
+              .finally(() => setBusyAction(null));
           }}
           onProvisionLepao431={() => {
             setBusyAction('lepao');
-            void api.provision_lepao431().finally(() => setBusyAction(null));
+            setContextPrompt({ kind: 'provision', target: 'lepao', status: 'running' });
+            void api
+              .provision_lepao431()
+              .then((res) => {
+                setContextPrompt((prev) =>
+                  prev && prev.kind === 'provision' && prev.target === 'lepao'
+                    ? { ...prev, status: res.ok ? 'ok' : 'error', summary: res.detail }
+                    : prev
+                );
+                showToast(res.ok ? 'success' : 'warn', res.detail);
+                return api.get_tick_state().then(applyTick);
+              })
+              .catch((err: unknown) => {
+                const msg = typeof err === 'string' ? err : '下载/安装步道乐跑 v4.3.1 异常';
+                setContextPrompt((prev) =>
+                  prev && prev.kind === 'provision' && prev.target === 'lepao'
+                    ? { ...prev, status: 'error', summary: msg }
+                    : prev
+                );
+                showToast('warn', msg);
+              })
+              .finally(() => setBusyAction(null));
           }}
           onApplyAntiUpdate={() => {
             setBusyAction('anti');
-            void api.apply_anti_update().finally(() => setBusyAction(null));
+            void api
+              .apply_anti_update()
+              .then((res) => {
+                showToast(res.ok ? 'success' : 'warn', res.detail);
+              })
+              .finally(() => setBusyAction(null));
           }}
           onSaveAmapKey={(amapKey) => updateUiPrefs({ ...app.uiPrefs, amapKey })}
           onReadMumuGps={() => {
@@ -735,6 +851,55 @@ export default function App() {
           }}
         />
       </main>
+
+      <GuideModal
+        open={guideOpen}
+        appName="SchoolRun Killer"
+        multiApp={true}
+        hideCursorOnTip={hideCursorOnTip}
+        onToggleHideCursorOnTip={handleToggleHideCursorOnTip}
+        onClose={handleCloseGuide}
+        onEnableSimDemo={() => {
+          if (!app.tick.simMode) {
+            void api.toggle_sim_mode({ enabled: true }).then(applyTick);
+          }
+          showToast('info', '已开启离线仿真演练模式：在地图上左键点选几个点，再点「开始沿路巡航」即可体验！');
+        }}
+        onJumpToSystemTab={() => setActiveTab('system')}
+      />
+
+      <ContextualPromptModal
+        prompt={contextPrompt}
+        logs={app.tick.logs}
+        onClose={() => setContextPrompt(null)}
+        onLoadStadium6={() => {
+          void api
+            .route_load_stadium6()
+            .then((r) => {
+              applyRoute(r);
+              setStartConfirmed(true);
+              if (r.waypoints[0]) requestFocus(r.waypoints[0]);
+              showToast('success', '已生成 6 点标准操场跑道，可拖动控制点贴合你的学校操场！');
+            })
+            .catch((err: unknown) => {
+              showToast('warn', typeof err === 'string' ? err : '加载6点操场失败');
+            });
+        }}
+        onFocusPlanTab={() => setActiveTab('plan')}
+        onStartSimCruise={(restart) => {
+          void api.toggle_sim_mode({ enabled: true }).then(async () => {
+            const tick = await api.start_route_cruise({ restart });
+            applyTick(tick);
+            showToast('success', '已开启离线仿真模式并启动沿路巡航！');
+          });
+        }}
+        onForceOfflineCruise={(restart) => {
+          void api.start_route_cruise({ restart }).then(applyTick);
+        }}
+        onJumpToSystemTab={() => setActiveTab('system')}
+      />
+
+      <HoverTipOverlay hideCursorOnTip={hideCursorOnTip} />
 
       {toast && (
         <div

@@ -911,6 +911,21 @@ export function MapWorkbench({
 
     const hit = hitTestPoint(cx, cy);
     setHoverHandle(Boolean(hit));
+    if (hit?.kind === 'waypoint') {
+      e.currentTarget.setAttribute('data-tip-title', `路线控制点 #${hit.index + 1}`);
+      e.currentTarget.setAttribute(
+        'data-tip',
+        activeTab === 'plan'
+          ? '按住左键拖拽可实时改线；在此点上单击鼠标右键可直接删除（Ctrl+Z 撤销）。'
+          : '切回「路线规划 (Ctrl+1)」可拖拽微调或右键删除此控制点。'
+      );
+    } else if (hit?.kind === 'midpoint') {
+      e.currentTarget.setAttribute('data-tip-title', `线段中点插点 (+)`);
+      e.currentTarget.setAttribute('data-tip', '单击左键在此两控制点中间插入一个新控制点，用于精细贴合弯道。');
+    } else if (e.currentTarget.hasAttribute('data-tip')) {
+      e.currentTarget.removeAttribute('data-tip');
+      e.currentTarget.removeAttribute('data-tip-title');
+    }
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -1054,6 +1069,8 @@ export function MapWorkbench({
             value={mapLayer}
             onChange={(e) => onChangeLayer(e.target.value as MapLayerId)}
             aria-label="底图图层"
+            data-tip-title="切换地图底图图层"
+            data-tip="支持高德深色 / 高德矢量 / 高德卫星影像 / OpenStreetMap 等多源底图，自动精确处理 GCJ-02 与 WGS-84 坐标偏移。"
           >
             {LAYER_OPTIONS.map((opt) => (
               <option key={opt.id} value={opt.id}>
@@ -1072,6 +1089,8 @@ export function MapWorkbench({
               padding: '0 6px',
               cursor: 'pointer',
             }}
+            data-tip-title="显示校园步行路网"
+            data-tip="在地图上叠加绘出已缓存的校园道路拓扑线，方便查看哪些小路支持自动贴路吸附。"
           >
             <input
               type="checkbox"
@@ -1091,6 +1110,8 @@ export function MapWorkbench({
                 setRefreshingRoads(false)
               );
             }}
+            data-tip-title="拉取并缓存当前视野路网"
+            data-tip="从 OpenStreetMap 在线拉取当前屏幕范围内的最新校园步道与操场路径并永久缓存到本地，提升自动贴路准确度。"
           >
             <RefreshCw size={11} className={refreshingRoads ? 'spin' : ''} />
             刷新路网
@@ -1100,14 +1121,21 @@ export function MapWorkbench({
             type="button"
             className={`btn btn-xs ${pickStartMode ? 'btn-primary' : 'btn-secondary'}`}
             onClick={() => setPickStartMode((v) => !v)}
-            title="在地图上点选新的起跑点"
+            data-tip-title="地图点选起跑点"
+            data-tip="开启后在地图任意位置点一下左键，即可将该处设为新的起跑点并将虚拟定位瞬移过去（也可随时右键地图设起点）。"
+            data-tip-kbd="Esc 取消"
           >
             <Crosshair size={11} />
             {pickStartMode ? '请在地图点击起点' : '设起点'}
           </button>
 
           <div style={{ marginLeft: 'auto', display: 'flex', alignItems: 'center', gap: 4 }}>
-            <span className="status-pill" style={{ height: 23, fontSize: '0.65rem' }}>
+            <span
+              className="status-pill"
+              style={{ height: 23, fontSize: '0.65rem' }}
+              data-tip-title="地图瓦片缓存状态"
+              data-tip="显示当前内存与本地磁盘已缓存的地图瓦片数量；本地缓存后即使断网也可流畅浏览。"
+            >
               瓦片 {tileStats.memoryCount + tileStats.cachedCount} · 失败 {tileStats.failedCount}
             </span>
             <button
@@ -1118,7 +1146,8 @@ export function MapWorkbench({
                 setTileTick((n) => n + 1);
                 onRetryTiles();
               }}
-              title="重试加载失败的地图瓦片"
+              data-tip-title="重新加载失败瓦片"
+              data-tip="清除瓦片冷却状态并重新请求刚才因网络波动未加载成功的地图区块。"
             >
               <RotateCcw size={11} />
               重试
@@ -1158,6 +1187,8 @@ export function MapWorkbench({
               userPannedRef.current = false;
               applyCenter(currentPos);
             }}
+            data-tip-title="视角对准跑者当前位置"
+            data-tip="将地图中心移回红点（当前实时虚拟 GPS 位置），若开启了视角跟随还会恢复自动跟随。"
           >
             <LocateFixed size={11} />
             当前
@@ -1166,11 +1197,19 @@ export function MapWorkbench({
             type="button"
             className="btn btn-secondary btn-xs"
             onClick={() => applyCenter(startPos)}
+            data-tip-title="视角回到起跑点"
+            data-tip="将地图中心移至绿色起跑点标记处（仅移动画面视角，不会打断正在进行的跑步）。"
           >
             <MapPin size={11} />
             起点
           </button>
-          <button type="button" className="btn btn-secondary btn-xs" onClick={fitRouteView}>
+          <button
+            type="button"
+            className="btn btn-secondary btn-xs"
+            onClick={fitRouteView}
+            data-tip-title="自适应总览整条路线"
+            data-tip="自动计算整条规划轨迹的范围并缩放到最合适的地图视野。"
+          >
             <RouteIcon size={11} />
             路线
           </button>

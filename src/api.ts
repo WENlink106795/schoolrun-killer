@@ -801,7 +801,7 @@ function advanceMockTick(m: MockInternals) {
     }
   }
 
-  const speedMs = 1000 / Math.max(210, Math.min(480, targetPaceS));
+  const speedMs = 1000 / Math.max(210, Math.min(630, targetPaceS));
   const stepM = speedMs * dt;
   const poly = m.state.route.resolvedPolyline;
 

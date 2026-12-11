@@ -21,12 +21,12 @@ use campus::{
 use cli::run_preflight_check_for_app as cli_run_preflight_check_for_app;
 use engine::MotionEngine;
 use geo::{haversine_m, wgs84_to_gcj02, CoordSystem, LatLon};
-use mumu::{discover_mumu, hidden_command, MumuClient};
+use mumu::{discover_mumu, hidden_command, MumuClient, DEFAULT_GATEWAY_PORT};
 use ocr::analyze_screenshot_png_with_keywords;
 use pace_profile::{PaceConfig, PaceHistoryPoint, PaceStyle};
 use provisioner::{
-    apply_anti_auto_update, find_local_lepao_apk, install_and_configure_mumu, install_lepao_apk,
-    EXPECTED_APK_FILENAME, MUMU_ANDROID12_SETTINGS,
+    apply_anti_auto_update, ensure_lepao_apk, install_and_configure_mumu, install_lepao_apk,
+    MUMU_ANDROID12_SETTINGS,
 };
 use road_snap::{
     get_road_edges_in_bbox, get_road_source_summary, refresh_viewport_roads as snap_refresh_roads,
@@ -234,12 +234,12 @@ impl From<&PaceConfig> for PaceConfigDto {
 impl PaceConfigDto {
     fn into_pace_config(self, existing_seed: Option<u64>) -> PaceConfig {
         let min_p = if self.min_pace_min.is_finite() {
-            self.min_pace_min.clamp(3.5, 7.5)
+            self.min_pace_min.clamp(3.5, 10.5)
         } else {
             5.3333
         };
         let max_p = if self.max_pace_min.is_finite() {
-            self.max_pace_min.clamp(3.5, 7.5)
+            self.max_pace_min.clamp(3.5, 10.5)
         } else {
             6.6667
         };
@@ -507,6 +507,7 @@ pub struct MumuStatusState {
     pub connected: bool,
     pub offline_mode: bool,
     pub vm_index: u32,
+    pub gateway_port: u16,
     pub instance_name: String,
     pub android_version: String,
     pub app_version: String,
@@ -522,6 +523,7 @@ impl Default for MumuStatusState {
             connected: false,
             offline_mode: true,
             vm_index: 0,
+            gateway_port: DEFAULT_GATEWAY_PORT,
             instance_name: "MuMu12-Android12 (离线待命)".to_string(),
             android_version: "12".to_string(),
             app_version: String::new(),
@@ -552,6 +554,11 @@ impl MumuStatusState {
         }
         Some(MumuClient {
             vm_index: self.vm_index,
+            gateway_port: if self.gateway_port > 0 {
+                self.gateway_port
+            } else {
+                DEFAULT_GATEWAY_PORT
+            },
             manager_path: self.manager_path.clone(),
             adb_path: self.adb_path.clone(),
             serial: self.serial.clone(),
@@ -580,6 +587,8 @@ pub struct CoreState {
     pub last_checkpoint_save: Instant,
     pub was_moving: bool,
     pub last_punched_cp_count: u32,
+    pub ocr_cp_done: Option<u32>,
+    pub ocr_cp_total: Option<u32>,
 }
 
 pub type AppState = Arc<Mutex<CoreState>>;
@@ -648,6 +657,11 @@ fn expand_raw_polyline(doc: &RouteDocument) -> Vec<LatLon> {
 impl CoreState {
     pub fn init_default() -> Self {
         let ui_prefs = UiPrefs::load();
+        let has_custom_campus = ui_prefs
+            .campus_file
+            .as_deref()
+            .map(|s| !s.trim().is_empty())
+            .unwrap_or(false);
         let mut campus = builtin_beijing_default_profile();
         if let Some(ref cp_path) = ui_prefs.campus_file {
             let trimmed = cp_path.trim();
@@ -696,12 +710,25 @@ impl CoreState {
             last_checkpoint_save: Instant::now(),
             was_moving: false,
             last_punched_cp_count: 0,
+            ocr_cp_done: None,
+            ocr_cp_total: None,
         };
 
         core.rebuild_route_cache(false);
 
         if let Some(ckpt) = core.progress_store.load() {
             if core.engine.restore_progress(&ckpt, true) {
+                let mut sim_start = start;
+                if !has_custom_campus {
+                    if let (Some(clat), Some(clon)) = (ckpt.lat, ckpt.lon) {
+                        if LatLon::new(clat, clon).is_valid()
+                            && haversine_m(start.lat, start.lon, clat, clon) > 3000.0
+                        {
+                            core.engine.set_start(clat, clon);
+                            sim_start = LatLon::new(clat, clon);
+                        }
+                    }
+                }
                 if let Some(tk) = ckpt.target_km.filter(|&k| k.is_finite() && k > 0.0) {
                     core.target_km = tk;
                     core.sim.set_target_km(tk);
@@ -711,8 +738,8 @@ impl CoreState {
                 }
                 core.sim.set_route(
                     core.cached_route.clone(),
-                    Some(start.lat),
-                    Some(start.lon),
+                    Some(sim_start.lat),
+                    Some(sim_start.lon),
                     true,
                 );
                 core.last_punched_cp_count = core
@@ -1023,7 +1050,19 @@ impl CoreState {
         } else if sim_alert == "app_pause" {
             ("warn".to_string(), "模拟 App 暂停".to_string())
         } else if let Some(ref hr) = snap.hold_reason {
-            ("warn".to_string(), format!("运行护航暂停 ({hr})"))
+            if hr == "face" {
+                (
+                    "danger".to_string(),
+                    "OCR 检测到验证弹窗 · 已暂停保护".to_string(),
+                )
+            } else if hr == "paused" || hr == "pause" {
+                (
+                    "warn".to_string(),
+                    "OCR 检测到 App 暂停 · 护航等待".to_string(),
+                )
+            } else {
+                ("warn".to_string(), format!("运行护航暂停 ({hr})"))
+            }
         } else if running && sim_enabled {
             ("safe".to_string(), "仿真巡航中".to_string())
         } else if running {
@@ -1061,6 +1100,15 @@ impl CoreState {
             memory_count: tile_cache.mem_len() as u64,
         };
 
+        let (cp_done, cp_total) = if sim_enabled {
+            (sim_snap.cp_done, sim_snap.cp_total)
+        } else {
+            (
+                self.ocr_cp_done.unwrap_or(0),
+                self.ocr_cp_total.unwrap_or(2),
+            )
+        };
+
         TickStateDto {
             connected: self.mumu_status.connected,
             sim_mode: sim_enabled,
@@ -1082,8 +1130,8 @@ impl CoreState {
             target_km: self.target_km,
             elapsed_s,
             eta_s,
-            cp_done: sim_snap.cp_done,
-            cp_total: sim_snap.cp_total,
+            cp_done,
+            cp_total,
             guard_state,
             guard_label,
             pace_phase: snap.pace_sample.phase_label,
@@ -1164,6 +1212,7 @@ fn discover_and_connect_mumu(target_package: &str) -> (MumuStatusState, Option<M
             connected: false,
             offline_mode: true,
             vm_index: disc.vm_index,
+            gateway_port: disc.gateway_port,
             instance_name,
             android_version,
             app_version: String::new(),
@@ -1177,6 +1226,30 @@ fn discover_and_connect_mumu(target_package: &str) -> (MumuStatusState, Option<M
 
     match client.connect_adb() {
         Ok(serial) => {
+            if let Ok(boot) = client.adb_shell(&["getprop", "sys.boot_completed"]) {
+                let b = boot.trim();
+                if !b.is_empty() && b != "1" {
+                    let status = MumuStatusState {
+                        connected: false,
+                        offline_mode: true,
+                        vm_index: client.vm_index,
+                        gateway_port: client.gateway_port,
+                        instance_name,
+                        android_version,
+                        app_version: String::new(),
+                        serial,
+                        adb_path: client.adb_path.clone(),
+                        manager_path: client.manager_path.clone(),
+                        message: "MuMu12 正在开机启动，等待 Android 系统就绪…".to_string(),
+                    };
+                    return (
+                        status,
+                        None,
+                        "MuMu12 正在开机启动，等待系统就绪后自动连接".to_string(),
+                    );
+                }
+            }
+
             if let Ok(rel) = client.adb_shell(&["getprop", "ro.build.version.release"]) {
                 if !rel.trim().is_empty() {
                     android_version = rel.trim().to_string();
@@ -1192,12 +1265,14 @@ fn discover_and_connect_mumu(target_package: &str) -> (MumuStatusState, Option<M
                 .unwrap_or_default();
 
             let msg = format!(
-                "已连接 {instance_name} (Android {android_version} · {serial})"
+                "已连接 {instance_name} (Android {android_version} · {serial} · 网关:{})",
+                client.gateway_port
             );
             let status = MumuStatusState {
                 connected: true,
                 offline_mode: false,
                 vm_index: client.vm_index,
+                gateway_port: client.gateway_port,
                 instance_name,
                 android_version,
                 app_version,
@@ -1213,6 +1288,7 @@ fn discover_and_connect_mumu(target_package: &str) -> (MumuStatusState, Option<M
                 connected: false,
                 offline_mode: true,
                 vm_index: disc.vm_index,
+                gateway_port: disc.gateway_port,
                 instance_name,
                 android_version,
                 app_version: String::new(),
@@ -1226,6 +1302,38 @@ fn discover_and_connect_mumu(target_package: &str) -> (MumuStatusState, Option<M
     }
 }
 
+fn ensure_connected_mumu_client(state: &AppState) -> Result<MumuClient, String> {
+    let target_pkg = {
+        let Ok(core) = state.lock() else {
+            return Err("内部状态锁异常".to_string());
+        };
+        if core.mumu_status.connected {
+            if let Some(c) = core
+                .engine
+                .client()
+                .cloned()
+                .or_else(|| core.mumu_status.build_client())
+            {
+                return Ok(c);
+            }
+        }
+        core.active_app.package_name.clone()
+    };
+
+    let (status, client_opt, log_msg) = discover_and_connect_mumu(&target_pkg);
+    if let Ok(mut core) = state.lock() {
+        let ok = status.connected;
+        core.mumu_status = status.clone();
+        if let Some(ref c) = client_opt {
+            core.engine.attach_client(Some(c.clone()));
+        }
+        if ok {
+            core.push_log("success", log_msg);
+        }
+    }
+    client_opt.ok_or_else(|| status.message)
+}
+
 fn spawn_ticker_thread(state: AppState) {
     std::thread::spawn(move || {
         let mut last_tick = Instant::now();
@@ -1235,77 +1343,179 @@ fn spawn_ticker_thread(state: AppState) {
             let raw_dt = now.duration_since(last_tick).as_secs_f64().clamp(0.01, 1.0);
             last_tick = now;
 
-            let Ok(mut core) = state.lock() else {
-                continue;
+            let push_opt = {
+                let Ok(mut core) = state.lock() else {
+                    continue;
+                };
+
+                let sim_enabled = core.sim.is_enabled();
+                if sim_enabled {
+                    if core.sim.is_face_verify() {
+                        core.engine.set_hold(Some("face".to_string()));
+                    } else if core.sim.is_paused() {
+                        core.engine.set_hold(Some("pause".to_string()));
+                    } else if matches!(core.engine.hold_reason(), Some("face" | "pause" | "paused"))
+                    {
+                        core.engine.set_hold(None);
+                    }
+                }
+
+                let sim_mult = if sim_enabled {
+                    core.sim.speed_multiplier()
+                } else {
+                    1.0
+                };
+                let (snap, push_opt) = core.engine.step_detached(raw_dt * sim_mult);
+
+                if sim_enabled {
+                    let sim_snap = core.sim.step(raw_dt, snap.lat, snap.lon, snap.speed_ms);
+                    if sim_snap.cp_done > core.last_punched_cp_count {
+                        core.last_punched_cp_count = sim_snap.cp_done;
+                        core.push_log(
+                            "success",
+                            format!(
+                                "虚拟打卡点已触发打卡 ({}/{})",
+                                sim_snap.cp_done, sim_snap.cp_total
+                            ),
+                        );
+                    }
+                }
+
+                core.drain_engine_logs();
+
+                let is_moving = snap.mode == "route" || snap.mode == "joystick";
+                if (is_moving
+                    && core.last_checkpoint_save.elapsed()
+                        >= Duration::from_secs(CHECKPOINT_SAVE_INTERVAL_SECS))
+                    || (core.was_moving && !is_moving)
+                {
+                    core.save_checkpoint_now();
+                }
+                core.was_moving = is_moving;
+                push_opt
             };
 
-            let sim_enabled = core.sim.is_enabled();
-            if sim_enabled {
-                if core.sim.is_face_verify() {
-                    core.engine.set_hold(Some("face".to_string()));
-                } else if core.sim.is_paused() {
-                    core.engine.set_hold(Some("pause".to_string()));
-                } else if matches!(core.engine.hold_reason(), Some("face" | "pause")) {
-                    core.engine.set_hold(None);
+            if let Some((client, lat, lon)) = push_opt {
+                let res = client.set_wgs84(lat, lon);
+                if let Ok(mut core) = state.lock() {
+                    let triggered_pause = core.engine.record_client_push_result(res);
+                    if triggered_pause {
+                        core.mumu_status.connected = false;
+                        core.mumu_status.offline_mode = true;
+                        core.mumu_status.message =
+                            "MuMu12 定位通信连续失败，已自动暂停并等待重连…".to_string();
+                    }
+                    core.drain_engine_logs();
                 }
             }
-
-            let sim_mult = if sim_enabled {
-                core.sim.speed_multiplier()
-            } else {
-                1.0
-            };
-            let snap = core.engine.step(raw_dt * sim_mult);
-
-            if sim_enabled {
-                let sim_snap = core.sim.step(raw_dt, snap.lat, snap.lon, snap.speed_ms);
-                if sim_snap.cp_done > core.last_punched_cp_count {
-                    core.last_punched_cp_count = sim_snap.cp_done;
-                    core.push_log(
-                        "success",
-                        format!(
-                            "虚拟打卡点已触发打卡 ({}/{})",
-                            sim_snap.cp_done, sim_snap.cp_total
-                        ),
-                    );
-                }
-            }
-
-            core.drain_engine_logs();
-
-            let is_moving = snap.mode == "route" || snap.mode == "joystick";
-            if (is_moving
-                && core.last_checkpoint_save.elapsed()
-                    >= Duration::from_secs(CHECKPOINT_SAVE_INTERVAL_SECS))
-                || (core.was_moving && !is_moving)
-            {
-                core.save_checkpoint_now();
-            }
-            core.was_moving = is_moving;
         }
     });
 }
 
+fn spawn_mumu_background_threads(state: AppState) {
+    let reconnect_state = Arc::clone(&state);
+    std::thread::Builder::new()
+        .name("mumu-auto-reconnect".to_string())
+        .spawn(move || {
+            let mut first_probe = true;
+            loop {
+                let target_pkg_opt = reconnect_state.lock().ok().and_then(|core| {
+                    if !core.mumu_status.connected && !core.sim.is_enabled() {
+                        Some(core.active_app.package_name.clone())
+                    } else {
+                        None
+                    }
+                });
+
+                if let Some(target_pkg) = target_pkg_opt {
+                    let (status, client_opt, log_msg) = discover_and_connect_mumu(&target_pkg);
+                    let sync_client = if status.connected && client_opt.is_some() {
+                        let mut sync_target = None;
+                        if let Ok(mut core) = reconnect_state.lock() {
+                            if !core.mumu_status.connected && !core.sim.is_enabled() {
+                                core.mumu_status = status;
+                                core.engine.attach_client(client_opt.clone());
+                                core.push_log("success", log_msg);
+                                if core.route_doc.waypoints.is_empty()
+                                    && !core.engine.has_resumable_progress()
+                                    && !core.engine.is_running()
+                                {
+                                    sync_target = client_opt;
+                                }
+                            }
+                        }
+                        sync_target
+                    } else {
+                        if first_probe {
+                            if let Ok(mut core) = reconnect_state.lock() {
+                                if !core.mumu_status.connected {
+                                    core.mumu_status = status;
+                                    core.push_log("info", log_msg);
+                                }
+                            }
+                        }
+                        None
+                    };
+
+                    if let Some(client) = sync_client {
+                        if let Ok(Some((lat, lon))) = client.gps_status() {
+                            if LatLon::new(lat, lon).is_valid()
+                                && (lat.abs() > 1e-6 || lon.abs() > 1e-6)
+                            {
+                                if let Ok(mut core) = reconnect_state.lock() {
+                                    if core.route_doc.waypoints.is_empty()
+                                        && !core.engine.has_resumable_progress()
+                                        && !core.engine.is_running()
+                                    {
+                                        core.engine.set_start(lat, lon);
+                                        let _ = core.engine.set_position(lat, lon, false, true);
+                                        let cached = core.cached_route.clone();
+                                        core.sim.set_route(cached, Some(lat), Some(lon), false);
+                                        core.push_log(
+                                            "info",
+                                            format!(
+                                                "已读取 MuMu12 当前定位并同步地图起点 ({lat:.6}, {lon:.6})"
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    first_probe = false;
+                }
+
+                std::thread::sleep(Duration::from_secs(4));
+            }
+        })
+        .ok();
+}
+
 fn spawn_live_ocr_guard_thread(state: AppState) {
-    std::thread::spawn(move || {
-        loop {
-            std::thread::sleep(Duration::from_millis(3500));
+    std::thread::Builder::new()
+        .name("mumu-ocr-guard".to_string())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(2500));
             let probe_ctx = {
                 let Ok(core) = state.lock() else {
                     continue;
                 };
-                let snap = core.engine.snapshot();
-                let moving = snap.mode == "route" || snap.mode == "joystick";
-                if !core.mumu_status.connected || core.sim.is_enabled() || !moving {
+                let active_or_held = core.engine.is_running()
+                    || matches!(core.engine.hold_reason(), Some("face" | "pause" | "paused"));
+                if !core.mumu_status.connected || core.sim.is_enabled() || !active_or_held {
                     None
                 } else {
-                    core.mumu_status.build_client().map(|c| {
-                        (
-                            c,
-                            core.active_app.verify_keywords.clone(),
-                            core.active_app.name.clone(),
-                        )
-                    })
+                    core.engine
+                        .client()
+                        .cloned()
+                        .or_else(|| core.mumu_status.build_client())
+                        .map(|c| {
+                            (
+                                c,
+                                core.active_app.verify_keywords.clone(),
+                                core.active_app.name.clone(),
+                            )
+                        })
                 }
             };
 
@@ -1318,9 +1528,26 @@ fn spawn_live_ocr_guard_thread(state: AppState) {
             let Ok(ocr_state) = analyze_screenshot_png_with_keywords(&png, &keywords) else {
                 continue;
             };
-            if ocr_state.face_verify {
-                if let Ok(mut core) = state.lock() {
-                    if core.engine.hold_reason().is_none() {
+            if let Ok(mut core) = state.lock() {
+                if !core.mumu_status.connected || core.sim.is_enabled() {
+                    continue;
+                }
+                if let Some(tot) = ocr_state.cp_total {
+                    core.ocr_cp_total = Some(tot);
+                }
+                if let Some(done) = ocr_state.cp_done {
+                    let increased = core.ocr_cp_done.map_or(done > 0, |prev| done > prev);
+                    core.ocr_cp_done = Some(done);
+                    if increased {
+                        let tot_s = core
+                            .ocr_cp_total
+                            .map_or("?".to_string(), |t| t.to_string());
+                        core.push_log("success", format!("✔ OCR 识别到打卡完成：{done}/{tot_s}"));
+                    }
+                }
+
+                if ocr_state.face_verify {
+                    if core.engine.hold_reason() != Some("face") {
                         core.engine.set_hold(Some("face".to_string()));
                         core.save_checkpoint_now();
                         core.push_log(
@@ -1330,10 +1557,16 @@ fn spawn_live_ocr_guard_thread(state: AppState) {
                             ),
                         );
                     }
+                } else if ocr_state.paused {
+                    core.engine.set_hold(Some("paused".to_string()));
+                    core.save_checkpoint_now();
+                } else if matches!(core.engine.hold_reason(), Some("face" | "paused")) {
+                    core.engine.set_hold(None);
                 }
+                core.drain_engine_logs();
             }
-        }
-    });
+        })
+        .ok();
 }
 
 // ---------------------------------------------------------------------------
@@ -1425,7 +1658,7 @@ async fn search_place(
 }
 
 #[tauri::command]
-fn set_start_position(
+async fn set_start_position(
     state: State<'_, AppState>,
     lat: f64,
     lon: f64,
@@ -1434,18 +1667,59 @@ fn set_start_position(
     if !LatLon::new(lat, lon).is_valid() {
         return Err("起点坐标无效".to_string());
     }
+
+    let sim_enabled = {
+        let core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        core.sim.is_enabled()
+    };
+
+    let state_clone = Arc::clone(&*state);
+    let injected = if move_current && !sim_enabled {
+        tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            match ensure_connected_mumu_client(&state_clone) {
+                Ok(client) => {
+                    client.set_wgs84(lat, lon)?;
+                    Ok(true)
+                }
+                Err(_) => Ok(false),
+            }
+        })
+        .await
+        .map_err(|e| format!("设置起点任务异常: {e}"))?
+    } else {
+        Ok(false)
+    };
+
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    core.engine.set_start(lat, lon);
-    if move_current {
-        let should_reset_trail = !core.engine.has_resumable_progress();
-        core.engine.set_position(lat, lon, true, should_reset_trail)?;
+    match injected {
+        Err(err) => {
+            core.push_log("error", format!("设置起点并注入模拟器定位失败：{err}"));
+            return Err(format!("注入模拟器定位失败：{err}"));
+        }
+        Ok(pushed_to_mumu) => {
+            core.engine.set_start(lat, lon);
+            if move_current {
+                let should_reset_trail = !core.engine.has_resumable_progress();
+                core.engine
+                    .set_position(lat, lon, false, should_reset_trail)?;
+            }
+            let cached = core.cached_route.clone();
+            core.sim.set_route(cached, Some(lat), Some(lon), true);
+            if pushed_to_mumu {
+                core.push_log(
+                    "success",
+                    format!("已设置起跑点并同步传送至 MuMu12 ({lat:.6}, {lon:.6})"),
+                );
+            } else if move_current && !sim_enabled {
+                core.push_log(
+                    "warn",
+                    format!("未检测到运行中的 MuMu12，仅在本地更新起跑点 ({lat:.6}, {lon:.6})"),
+                );
+            } else {
+                core.push_log("info", format!("已更新起跑点 ({lat:.6}, {lon:.6})"));
+            }
+        }
     }
-    let cached = core.cached_route.clone();
-    core.sim.set_route(cached, Some(lat), Some(lon), true);
-    core.push_log(
-        "info",
-        format!("已更新起跑点 ({lat:.6}, {lon:.6})"),
-    );
     Ok(core.app_state_dto())
 }
 
@@ -1544,30 +1818,48 @@ async fn import_campus_dialog(state: State<'_, AppState>) -> Result<Option<AppSt
         let _ = register_extra_road_graph(Path::new(rp));
     }
 
-    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    let start = loaded.default_start_latlon();
-    let name = loaded.campus_name.clone();
-    core.campus = loaded;
-    core.ui_prefs.campus_file = Some(path.to_string_lossy().to_string());
-    core.ui_prefs.hidden_landmark_ids.clear();
-    let _ = core.ui_prefs.save();
+    let (start, _name, sync_client) = {
+        let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        let start = loaded.default_start_latlon();
+        let name = loaded.campus_name.clone();
+        core.campus = loaded;
+        core.ui_prefs.campus_file = Some(path.to_string_lossy().to_string());
+        core.ui_prefs.hidden_landmark_ids.clear();
+        let _ = core.ui_prefs.save();
 
-    core.engine.set_start(start.lat, start.lon);
-    if !core.engine.has_resumable_progress() {
-        let _ = core.engine.set_position(start.lat, start.lon, true, true);
-        core.route_doc.set_mode(RouteMode::Polyline);
-        core.route_doc.clear();
-        core.rebuild_route_cache(false);
-        core.push_log(
-            "success",
-            format!("已导入校区侧载文件：{name} · 请先确定起点并瞬移到位"),
-        );
-    } else {
-        let cached = core.cached_route.clone();
-        core.sim
-            .set_route(cached, Some(start.lat), Some(start.lon), true);
-        core.push_log("success", format!("已导入校区侧载文件：{name}"));
+        core.engine.set_start(start.lat, start.lon);
+        let sync_client = if !core.engine.has_resumable_progress() {
+            let _ = core.engine.set_position(start.lat, start.lon, false, true);
+            core.route_doc.set_mode(RouteMode::Polyline);
+            core.route_doc.clear();
+            core.rebuild_route_cache(false);
+            core.push_log(
+                "success",
+                format!("已导入校区侧载文件：{name} · 请先确定起点并瞬移到位"),
+            );
+            if !core.sim.is_enabled() && core.mumu_status.connected {
+                core.engine
+                    .client()
+                    .cloned()
+                    .or_else(|| core.mumu_status.build_client())
+            } else {
+                None
+            }
+        } else {
+            let cached = core.cached_route.clone();
+            core.sim
+                .set_route(cached, Some(start.lat), Some(start.lon), true);
+            core.push_log("success", format!("已导入校区侧载文件：{name}"));
+            None
+        };
+        (start, name, sync_client)
+    };
+
+    if let Some(client) = sync_client {
+        let _ = tokio::task::spawn_blocking(move || client.set_wgs84(start.lat, start.lon)).await;
     }
+
+    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
     Ok(Some(core.app_state_dto()))
 }
 
@@ -1601,15 +1893,18 @@ async fn export_campus_dialog(state: State<'_, AppState>) -> Result<Option<Strin
 
 #[tauri::command]
 async fn read_mumu_gps(state: State<'_, AppState>) -> Result<Option<LatLon>, String> {
-    let client_opt = {
-        let core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-        core.mumu_status.build_client()
-    };
-    let Some(client) = client_opt else {
-        if let Ok(mut core) = state.lock() {
-            core.push_log("warn", "当前处于离线模式，无法读取 MuMu12 GPS");
+    let state_clone = Arc::clone(&*state);
+    let client = match tokio::task::spawn_blocking(move || ensure_connected_mumu_client(&state_clone))
+        .await
+        .map_err(|e| format!("连接 MuMu12 异常: {e}"))?
+    {
+        Ok(c) => c,
+        Err(reason) => {
+            if let Ok(mut core) = state.lock() {
+                core.push_log("warn", format!("读取 MuMu12 GPS 失败：{reason}"));
+            }
+            return Err(format!("未能连接 MuMu12：{reason}"));
         }
-        return Ok(None);
     };
 
     let gps = tokio::task::spawn_blocking(move || client.gps_status())
@@ -1618,25 +1913,42 @@ async fn read_mumu_gps(state: State<'_, AppState>) -> Result<Option<LatLon>, Str
 
     match gps {
         Ok(Some((lat, lon))) => {
+            if !LatLon::new(lat, lon).is_valid() || (lat.abs() <= 1e-6 && lon.abs() <= 1e-6) {
+                let msg = "MuMu GPS 尚未获取到有效坐标（0, 0），请先在模拟器内打开跑步软件或地图定位页";
+                if let Ok(mut core) = state.lock() {
+                    core.push_log("warn", msg);
+                }
+                return Err(msg.to_string());
+            }
             if let Ok(mut core) = state.lock() {
+                if !core.engine.is_running() {
+                    let has_progress = core.engine.has_resumable_progress();
+                    let _ = core.engine.set_position(lat, lon, false, !has_progress);
+                    if !has_progress {
+                        core.engine.set_start(lat, lon);
+                        let cached = core.cached_route.clone();
+                        core.sim.set_route(cached, Some(lat), Some(lon), false);
+                    }
+                }
                 core.push_log(
-                    "info",
-                    format!("读取到 MuMu GPS 定位: ({lat:.6}, {lon:.6})"),
+                    "success",
+                    format!("已读取 MuMu12 实时 GPS ({lat:.6}, {lon:.6})"),
                 );
             }
             Ok(Some(LatLon::new(lat, lon)))
         }
         Ok(None) => {
+            let msg = "MuMu12 GPS 暂无缓存定位点（请先在模拟器内触发一次定位或直接点「传送起点」）";
             if let Ok(mut core) = state.lock() {
-                core.push_log("warn", "MuMu GPS 暂无缓存定位点");
+                core.push_log("warn", msg);
             }
-            Ok(None)
+            Err(msg.to_string())
         }
         Err(err) => {
             if let Ok(mut core) = state.lock() {
                 core.push_log("warn", format!("读取 MuMu GPS 失败：{err}"));
             }
-            Ok(None)
+            Err(format!("读取 MuMu GPS 失败：{err}"))
         }
     }
 }
@@ -1688,67 +2000,190 @@ fn try_windows_geolocation() -> Option<(f64, f64, Option<f64>)> {
     None
 }
 
+fn format_ip_geo_label(country_code: Option<&str>, region: &str, city: &str) -> String {
+    let place = [region.trim(), city.trim()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let prefix = match country_code {
+        Some(cc) if cc.eq_ignore_ascii_case("CN") => "国内直连 IP 定位",
+        _ => "IP 粗定位",
+    };
+    if place.is_empty() {
+        prefix.to_string()
+    } else {
+        format!("{prefix} ({place})")
+    }
+}
+
+fn parse_ip_sb_geoip_json(payload: &serde_json::Value) -> Option<(f64, f64, String)> {
+    let lat = payload.get("latitude").and_then(|v| v.as_f64())?;
+    let lon = payload.get("longitude").and_then(|v| v.as_f64())?;
+    if !LatLon::new(lat, lon).is_valid() || (lat.abs() <= 1e-6 && lon.abs() <= 1e-6) {
+        return None;
+    }
+    let cc = payload.get("country_code").and_then(|v| v.as_str());
+    let region = payload.get("region").and_then(|v| v.as_str()).unwrap_or("");
+    let city = payload.get("city").and_then(|v| v.as_str()).unwrap_or("");
+    Some((lat, lon, format_ip_geo_label(cc, region, city)))
+}
+
+fn parse_ipwho_geoip_json(payload: &serde_json::Value) -> Option<(f64, f64, String)> {
+    if payload.get("success").and_then(|v| v.as_bool()) != Some(true) {
+        return None;
+    }
+    let lat = payload.get("latitude").and_then(|v| v.as_f64())?;
+    let lon = payload.get("longitude").and_then(|v| v.as_f64())?;
+    if !LatLon::new(lat, lon).is_valid() || (lat.abs() <= 1e-6 && lon.abs() <= 1e-6) {
+        return None;
+    }
+    let cc = payload.get("country_code").and_then(|v| v.as_str());
+    let region = payload.get("region").and_then(|v| v.as_str()).unwrap_or("");
+    let city = payload.get("city").and_then(|v| v.as_str()).unwrap_or("");
+    Some((lat, lon, format_ip_geo_label(cc, region, city)))
+}
+
+fn decode_utf8_or_gbk(bytes: &[u8]) -> String {
+    if let Ok(s) = std::str::from_utf8(bytes) {
+        if !s.contains('\u{FFFD}') {
+            return s.to_string();
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn MultiByteToWideChar(
+                code_page: u32,
+                dw_flags: u32,
+                lp_multi_byte_str: *const u8,
+                cb_multi_byte: i32,
+                lp_wide_char_str: *mut u16,
+                cch_wide_char: i32,
+            ) -> i32;
+        }
+        if !bytes.is_empty() && bytes.len() <= i32::MAX as usize {
+            unsafe {
+                let wlen = MultiByteToWideChar(
+                    936,
+                    0,
+                    bytes.as_ptr(),
+                    bytes.len() as i32,
+                    std::ptr::null_mut(),
+                    0,
+                );
+                if wlen > 0 {
+                    let mut wbuf = vec![0u16; wlen as usize];
+                    let written = MultiByteToWideChar(
+                        936,
+                        0,
+                        bytes.as_ptr(),
+                        bytes.len() as i32,
+                        wbuf.as_mut_ptr(),
+                        wlen,
+                    );
+                    if written > 0 {
+                        return String::from_utf16_lossy(&wbuf[..written as usize]);
+                    }
+                }
+            }
+        }
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_pconline_geoip_bytes(bytes: &[u8]) -> Option<(String, String)> {
+    let text = decode_utf8_or_gbk(bytes);
+    let val = serde_json::from_str::<serde_json::Value>(text.trim()).ok()?;
+    let pro = val
+        .get("pro")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    let city = val
+        .get("city")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .unwrap_or("")
+        .to_string();
+    if pro.is_empty() && city.is_empty() {
+        None
+    } else {
+        Some((pro, city))
+    }
+}
+
 fn try_ip_geolocation() -> Option<(f64, f64, String)> {
-    const IP_API_URL: &str =
-        "http://ip-api.com/json/?fields=status,lat,lon,city,regionName&lang=zh-CN";
+    const IP_SB_URL: &str = "https://api.ip.sb/geoip";
+    const PCONLINE_URL: &str = "https://whois.pconline.com.cn/ipJson.jsp?json=true";
+    const IPWHO_URL: &str = "https://ipwho.is/";
 
     let rt = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
         .ok()?;
 
-    let payload: serde_json::Value = rt.block_on(async {
-        let try_fetch = |direct: bool| async move {
-            let mut builder = reqwest::Client::builder()
-                .connect_timeout(Duration::from_secs(4))
-                .timeout(Duration::from_secs(4))
-                .user_agent("schoolrun-killer/1.0");
-            if direct {
-                builder = builder.no_proxy();
-            }
-            let client = builder.build().ok()?;
-            let resp = client.get(IP_API_URL).send().await.ok()?;
-            if !resp.status().is_success() {
-                return None;
-            }
-            resp.json::<serde_json::Value>().await.ok()
-        };
+    rt.block_on(async {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(5))
+            .user_agent("schoolrun-killer/1.0")
+            .build()
+            .ok()?;
 
-        match try_fetch(false).await {
-            Some(v) => Some(v),
-            None => try_fetch(true).await,
+        if let Ok(resp) = client.get(IP_SB_URL).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(parsed) = parse_ip_sb_geoip_json(&val) {
+                        return Some(parsed);
+                    }
+                }
+            }
         }
-    })?;
 
-    if payload.get("status").and_then(|v| v.as_str()) != Some("success") {
-        return None;
-    }
-    let lat = payload.get("lat").and_then(|v| v.as_f64())?;
-    let lon = payload.get("lon").and_then(|v| v.as_f64())?;
-    if !LatLon::new(lat, lon).is_valid() || (lat.abs() <= 1e-6 && lon.abs() <= 1e-6) {
-        return None;
-    }
-    let region = payload
-        .get("regionName")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let city = payload
-        .get("city")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .unwrap_or("");
-    let place = [region, city]
-        .into_iter()
-        .filter(|s| !s.is_empty())
-        .collect::<Vec<_>>()
-        .join(" ");
-    let label = if place.is_empty() {
-        "IP 粗定位".to_string()
-    } else {
-        format!("IP 粗定位 ({place})")
-    };
-    Some((lat, lon, label))
+        if let Ok(resp) = client.get(PCONLINE_URL).send().await {
+            if resp.status().is_success() {
+                if let Ok(bytes) = resp.bytes().await {
+                    if let Some((pro, city)) = parse_pconline_geoip_bytes(&bytes) {
+                        let query = format!("{pro} {city}").trim().to_string();
+                        let hits = storage_search_place_with_context(
+                            &query,
+                            "",
+                            &[],
+                            &[],
+                            None,
+                            None,
+                            true,
+                        );
+                        if let Some(hit) = hits.first() {
+                            if LatLon::new(hit.lat, hit.lon).is_valid() {
+                                return Some((
+                                    hit.lat,
+                                    hit.lon,
+                                    format_ip_geo_label(Some("CN"), &pro, &city),
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(resp) = client.get(IPWHO_URL).send().await {
+            if resp.status().is_success() {
+                if let Ok(val) = resp.json::<serde_json::Value>().await {
+                    if let Some(parsed) = parse_ipwho_geoip_json(&val) {
+                        return Some(parsed);
+                    }
+                }
+            }
+        }
+
+        None
+    })
 }
 
 fn resolve_user_location(
@@ -1801,17 +2236,54 @@ async fn locate_user_gps(state: State<'_, AppState>) -> Result<LocateGpsResponse
             .await
             .map_err(|e| format!("自动定位任务异常: {e}"))??;
 
+    let connected_client = {
+        let core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        if core.mumu_status.connected {
+            core.engine
+                .client()
+                .cloned()
+                .or_else(|| core.mumu_status.build_client())
+        } else {
+            None
+        }
+    };
+
+    let inject_res: Option<Result<(), String>> = if let Some(client) = connected_client {
+        if source == "mumu_gps" {
+            Some(Ok(()))
+        } else {
+            Some(
+                tokio::task::spawn_blocking(move || client.set_wgs84(lat, lon))
+                    .await
+                    .map_err(|e| format!("同步模拟器定位异常: {e}"))
+                    .and_then(|r| r),
+            )
+        }
+    } else {
+        None
+    };
+
     let (gcj_lat, gcj_lon) = wgs84_to_gcj02(lat, lon);
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
     core.engine.set_start(lat, lon);
     let should_reset_trail = !core.engine.has_resumable_progress();
-    core.engine.set_position(lat, lon, true, should_reset_trail)?;
+    let _ = core.engine.set_position(lat, lon, false, should_reset_trail);
     let cached = core.cached_route.clone();
     core.sim.set_route(cached, Some(lat), Some(lon), true);
-    core.push_log(
-        "success",
-        format!("已通过 {label} 定位至 ({lat:.6}, {lon:.6})"),
-    );
+    match inject_res {
+        Some(Ok(())) => core.push_log(
+            "success",
+            format!("已通过 {label} 定位至 ({lat:.6}, {lon:.6}) 并同步至 MuMu12"),
+        ),
+        Some(Err(err)) => core.push_log(
+            "warn",
+            format!("已通过 {label} 定位至 ({lat:.6}, {lon:.6})，但同步写入模拟器失败：{err}"),
+        ),
+        None => core.push_log(
+            "success",
+            format!("已通过 {label} 定位至 ({lat:.6}, {lon:.6})"),
+        ),
+    }
 
     Ok(LocateGpsResponseDto {
         location: LocateGpsResultDto {
@@ -2210,44 +2682,75 @@ async fn route_export_dialog(state: State<'_, AppState>) -> Result<Option<String
 }
 
 #[tauri::command]
-fn start_route_cruise(
+async fn start_route_cruise(
     state: State<'_, AppState>,
     restart: Option<bool>,
 ) -> Result<TickStateDto, String> {
     let do_restart = restart.unwrap_or(false);
-    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    let active_route = match core.route_doc.build_route(core.target_km, false) {
-        Ok(r) => r,
-        Err(err) => {
-            core.push_log("warn", err);
-            return Ok(core.tick_state_dto());
+    let push_opt = {
+        let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        let active_route = match core.route_doc.build_route(core.target_km, false) {
+            Ok(r) => r,
+            Err(err) => {
+                core.push_log("warn", err);
+                return Ok(core.tick_state_dto());
+            }
+        };
+        core.cached_route = Some(active_route.clone());
+
+        let snap_to_start = do_restart;
+        let resume = !do_restart;
+        let target_km = core.target_km;
+        let start = core.engine.start_pos();
+
+        core.sim.clear_mock_alert();
+        if matches!(core.engine.hold_reason(), Some("face" | "pause" | "paused")) {
+            core.engine.set_hold(None);
         }
+
+        let push = core.engine.start_route_detached(
+            active_route.clone(),
+            Some(target_km),
+            snap_to_start,
+            resume,
+        )?;
+
+        if do_restart {
+            core.sim
+                .reset(Some(active_route), Some(start.lat), Some(start.lon));
+            core.last_punched_cp_count = 0;
+            core.ocr_cp_done = None;
+            core.ocr_cp_total = None;
+        } else {
+            core.sim.set_route(Some(active_route), None, None, true);
+        }
+
+        if !core.sim.is_enabled() && !core.mumu_status.connected {
+            core.push_log(
+                "warn",
+                "当前未连接 MuMu12，将以离线轨迹预览模式运行（不会向模拟器写入定位）",
+            );
+        }
+
+        core.drain_engine_logs();
+        core.save_checkpoint_now();
+        push
     };
-    core.cached_route = Some(active_route.clone());
 
-    let snap_to_start = do_restart;
-    let resume = !do_restart;
-    let target_km = core.target_km;
-    let start = core.engine.start_pos();
-
-    core.sim.clear_mock_alert();
-    if matches!(core.engine.hold_reason(), Some("face" | "pause")) {
-        core.engine.set_hold(None);
+    if let Some((client, lat, lon)) = push_opt {
+        let res = tokio::task::spawn_blocking(move || client.set_wgs84(lat, lon))
+            .await
+            .map_err(|e| format!("起跑推送定位任务异常: {e}"))?;
+        if let Err(err) = res {
+            if let Ok(mut core) = state.lock() {
+                core.engine.stop_motion();
+                core.push_log("error", format!("起跑注入模拟器起点定位失败：{err}"));
+            }
+            return Err(format!("起跑注入模拟器起点定位失败：{err}"));
+        }
     }
 
-    core.engine
-        .start_route(active_route.clone(), Some(target_km), snap_to_start, resume)?;
-
-    if do_restart {
-        core.sim
-            .reset(Some(active_route), Some(start.lat), Some(start.lon));
-        core.last_punched_cp_count = 0;
-    } else {
-        core.sim.set_route(Some(active_route), None, None, true);
-    }
-
-    core.drain_engine_logs();
-    core.save_checkpoint_now();
+    let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
     Ok(core.tick_state_dto())
 }
 
@@ -2262,6 +2765,8 @@ fn clear_run_checkpoint(state: State<'_, AppState>) -> Result<TickStateDto, Stri
     let cached = core.cached_route.clone();
     core.sim.reset(cached, Some(start.lat), Some(start.lon));
     core.last_punched_cp_count = 0;
+    core.ocr_cp_done = None;
+    core.ocr_cp_total = None;
     core.push_log("info", "已清除运行断点与历史进度");
     Ok(core.tick_state_dto())
 }
@@ -2337,13 +2842,60 @@ fn set_motion_flags(
 }
 
 #[tauri::command]
-fn teleport_to_start(state: State<'_, AppState>) -> Result<TickStateDto, String> {
+async fn teleport_to_start(state: State<'_, AppState>) -> Result<TickStateDto, String> {
+    let (start, sim_enabled) = {
+        let core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        (core.engine.start_pos(), core.sim.is_enabled())
+    };
+
+    let state_clone = Arc::clone(&*state);
+    let injected = if !sim_enabled {
+        tokio::task::spawn_blocking(move || -> Result<bool, String> {
+            match ensure_connected_mumu_client(&state_clone) {
+                Ok(client) => {
+                    client.set_wgs84(start.lat, start.lon)?;
+                    Ok(true)
+                }
+                Err(_) => Ok(false),
+            }
+        })
+        .await
+        .map_err(|e| format!("传送起点任务异常: {e}"))?
+    } else {
+        Ok(false)
+    };
+
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    let start = core.engine.start_pos();
-    let should_reset_trail = !core.engine.has_resumable_progress();
-    core.engine
-        .set_position(start.lat, start.lon, true, should_reset_trail)?;
-    core.push_log("info", "已将当前虚拟定位传送至起跑点");
+    match injected {
+        Err(err) => {
+            core.push_log("error", format!("传送至起跑点失败：{err}"));
+            return Err(format!("传送至起跑点失败：{err}"));
+        }
+        Ok(pushed_to_mumu) => {
+            let should_reset_trail = !core.engine.has_resumable_progress();
+            core.engine
+                .set_position(start.lat, start.lon, false, should_reset_trail)?;
+            if pushed_to_mumu {
+                core.push_log(
+                    "success",
+                    format!("已将 MuMu12 定位传送至起跑点 ({:.6}, {:.6})", start.lat, start.lon),
+                );
+            } else if sim_enabled {
+                core.push_log(
+                    "info",
+                    format!("仿真模式：已将虚拟跑者复位至起跑点 ({:.6}, {:.6})", start.lat, start.lon),
+                );
+            } else {
+                core.push_log(
+                    "warn",
+                    format!(
+                        "未检测到运行中的 MuMu12，仅在本地地图定位至起跑点 ({:.6}, {:.6})",
+                        start.lat, start.lon
+                    ),
+                );
+            }
+        }
+    }
     Ok(core.tick_state_dto())
 }
 
@@ -2358,7 +2910,7 @@ fn clear_trail(state: State<'_, AppState>) -> Result<TickStateDto, String> {
 fn toggle_sim_mode(state: State<'_, AppState>, enabled: bool) -> Result<TickStateDto, String> {
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
     core.sim.set_enabled(enabled);
-    if !enabled && matches!(core.engine.hold_reason(), Some("face" | "pause")) {
+    if !enabled && matches!(core.engine.hold_reason(), Some("face" | "pause" | "paused")) {
         core.engine.set_hold(None);
     }
     core.push_log(
@@ -2410,7 +2962,7 @@ fn sim_trigger_app_pause(state: State<'_, AppState>) -> Result<TickStateDto, Str
 fn sim_clear_alert(state: State<'_, AppState>) -> Result<TickStateDto, String> {
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
     core.sim.clear_mock_alert();
-    if matches!(core.engine.hold_reason(), Some("face" | "pause")) {
+    if matches!(core.engine.hold_reason(), Some("face" | "pause" | "paused")) {
         core.engine.set_hold(None);
     }
     core.push_log("success", "已清除仿真告警，可直接点击「继续沿路巡航」");
@@ -2425,10 +2977,12 @@ fn sim_reset(state: State<'_, AppState>) -> Result<TickStateDto, String> {
     core.engine.clear_route_progress();
     core.engine.clear_trail();
     let start = core.engine.start_pos();
-    let _ = core.engine.set_position(start.lat, start.lon, true, true);
+    let _ = core.engine.set_position(start.lat, start.lon, false, true);
     let cached = core.cached_route.clone();
     core.sim.reset(cached, Some(start.lat), Some(start.lon));
     core.last_punched_cp_count = 0;
+    core.ocr_cp_done = None;
+    core.ocr_cp_total = None;
     core.progress_store.clear();
     core.push_log("info", "仿真演练已重置");
     Ok(core.tick_state_dto())
@@ -2657,38 +3211,53 @@ async fn run_preflight_check(state: State<'_, AppState>) -> Result<PreflightRepo
 async fn provision_mumu12(state: State<'_, AppState>) -> Result<ProvisionActionResultDto, String> {
     let logs_buf = Arc::new(Mutex::new(Vec::<String>::new()));
     let logs_cb = Arc::clone(&logs_buf);
+    let state_for_log = Arc::clone(&*state);
+    let target_pkg = {
+        let core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
+        core.active_app.package_name.clone()
+    };
 
     let res = tokio::task::spawn_blocking(move || {
-        install_and_configure_mumu(None, true, true, |msg| {
+        let prov_res = install_and_configure_mumu(None, true, true, |msg| {
             if let Ok(mut g) = logs_cb.lock() {
                 g.push(msg.to_string());
             }
-        })
+            if let Ok(mut core) = state_for_log.lock() {
+                core.push_log("info", msg.to_string());
+            }
+        })?;
+        let conn = discover_and_connect_mumu(&target_pkg);
+        Ok::<_, String>((prov_res, conn))
     })
     .await
     .map_err(|e| format!("配置 MuMu12 任务异常: {e}"))?;
 
     let collected = logs_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    for l in &collected {
-        core.push_log("info", l.clone());
-    }
 
     match res {
-        Ok(prov) => {
+        Ok((prov, (status, client_opt, _))) => {
             let detail = format!(
-                "已锁定 Android {} 实例 #{} ({})",
+                "已就绪 Android {} 实例 #{} ({})",
                 prov.android_version, prov.vm_index, prov.serial
             );
-            core.mumu_status.vm_index = prov.vm_index;
-            core.mumu_status.android_version = prov.android_version;
-            core.mumu_status.serial = prov.serial;
-            core.mumu_status.manager_path = Some(prov.manager_path);
-            core.mumu_status.adb_path = prov.adb_path;
+            if status.connected {
+                core.mumu_status = status;
+                core.engine.attach_client(client_opt);
+            } else {
+                core.mumu_status.vm_index = prov.vm_index;
+                core.mumu_status.gateway_port = status.gateway_port;
+                core.mumu_status.android_version = prov.android_version;
+                core.mumu_status.serial = prov.serial;
+                core.mumu_status.manager_path = Some(prov.manager_path);
+                core.mumu_status.adb_path = prov.adb_path;
+                let built_client = core.mumu_status.build_client();
+                core.engine.attach_client(built_client);
+            }
             core.push_log("success", detail.clone());
             Ok(ProvisionActionResultDto {
                 ok: true,
-                title: "MuMu12 Android 12 配置完成".to_string(),
+                title: "MuMu12 Android 12 部署完成".to_string(),
                 detail,
                 logs: collected,
             })
@@ -2697,7 +3266,7 @@ async fn provision_mumu12(state: State<'_, AppState>) -> Result<ProvisionActionR
             core.push_log("error", format!("一键配 MuMu12 失败：{err}"));
             Ok(ProvisionActionResultDto {
                 ok: false,
-                title: "MuMu12 配置失败".to_string(),
+                title: "MuMu12 部署未完成".to_string(),
                 detail: err,
                 logs: collected,
             })
@@ -2707,60 +3276,80 @@ async fn provision_mumu12(state: State<'_, AppState>) -> Result<ProvisionActionR
 
 #[tauri::command]
 async fn provision_lepao431(state: State<'_, AppState>) -> Result<ProvisionActionResultDto, String> {
-    let (adb_opt, serial) = {
+    let client_opt = {
         let core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-        (core.mumu_status.adb_path.clone(), core.mumu_status.serial.clone())
+        core.mumu_status.build_client()
     };
 
     let logs_buf = Arc::new(Mutex::new(Vec::<String>::new()));
     let logs_cb = Arc::clone(&logs_buf);
+    let state_for_log = Arc::clone(&*state);
 
-    let res = tokio::task::spawn_blocking(move || -> Result<String, String> {
-        let apk = find_local_lepao_apk(&[]).ok_or_else(|| {
-            format!("未找到并校验通过的 {EXPECTED_APK_FILENAME}，请将安装包置于 02-安装包/ 或缓存目录")
-        })?;
-        let adb = match adb_opt {
-            Some(p) if p.is_file() => p,
-            _ => {
-                let disc = discover_mumu(campus::REQUIRED_ANDROID_VERSION);
-                disc.adb.ok_or_else(|| "未找到 adb.exe，请先安装或启动 MuMu12".to_string())?
-            }
-        };
-        let status = install_lepao_apk(&adb, &serial, &apk, true, |msg| {
+    let res = tokio::task::spawn_blocking(move || -> Result<(String, bool), String> {
+        let push_live = |msg: &str| {
             if let Ok(mut g) = logs_cb.lock() {
                 g.push(msg.to_string());
             }
-        })?;
-        Ok(format!(
-            "已安装步道乐跑 v4.3.1 (versionCode={:?}, 防自动更新={})",
-            status.version_code, status.protected
-        ))
+            if let Ok(mut core) = state_for_log.lock() {
+                core.push_log("info", msg.to_string());
+            }
+        };
+
+        let (apk, downloaded_online) = ensure_lepao_apk(&[], None, &push_live)?;
+
+        let mut client = client_opt.unwrap_or_else(MumuClient::discover_default);
+        match (client.adb_path.clone(), client.connect_adb()) {
+            (Some(adb), Ok(live_serial)) if adb.is_file() => {
+                let status = install_lepao_apk(&adb, &live_serial, &apk, true, &push_live)?;
+                Ok((
+                    format!(
+                        "已{}并安装步道乐跑 v4.3.1 (实例 #{}, versionCode={:?}, 防自动更新={})",
+                        if downloaded_online { "联网下载" } else { "校验本地包" },
+                        client.vm_index,
+                        status.version_code,
+                        status.protected
+                    ),
+                    true,
+                ))
+            }
+            _ => Ok((
+                format!(
+                    "已{}步道乐跑 v4.3.1 官方包（SHA-256 校验通过，已缓存于 {}）；当前未检测到已启动的 MuMu12 实例，启动模拟器后再点一次即可直接装入。",
+                    if downloaded_online { "联网下载" } else { "就绪" },
+                    apk.display()
+                ),
+                false,
+            )),
+        }
     })
     .await
-    .map_err(|e| format!("安装乐跑任务异常: {e}"))?;
+    .map_err(|e| format!("下载/安装乐跑任务异常: {e}"))?;
 
     let collected = logs_buf.lock().map(|g| g.clone()).unwrap_or_default();
     let mut core = state.lock().map_err(|_| "内部状态锁异常".to_string())?;
-    for l in &collected {
-        core.push_log("info", l.clone());
-    }
 
     match res {
-        Ok(detail) => {
-            core.mumu_status.app_version = "4.3.1".to_string();
+        Ok((detail, installed_into_vm)) => {
+            if installed_into_vm {
+                core.mumu_status.app_version = "4.3.1".to_string();
+            }
             core.push_log("success", detail.clone());
             Ok(ProvisionActionResultDto {
                 ok: true,
-                title: "步道乐跑 4.3.1 安装完成".to_string(),
+                title: if installed_into_vm {
+                    "步道乐跑 4.3.1 下载并安装完成".to_string()
+                } else {
+                    "步道乐跑 4.3.1 已下载缓存就绪".to_string()
+                },
                 detail,
                 logs: collected,
             })
         }
         Err(err) => {
-            core.push_log("error", format!("安装乐跑 4.3.1 失败：{err}"));
+            core.push_log("error", format!("获取/安装乐跑 4.3.1 失败：{err}"));
             Ok(ProvisionActionResultDto {
                 ok: false,
-                title: "安装乐跑 4.3.1 失败".to_string(),
+                title: "获取/安装乐跑 4.3.1 失败".to_string(),
                 detail: err,
                 logs: collected,
             })
@@ -3093,27 +3682,10 @@ fn clear_logs(state: State<'_, AppState>) -> Result<TickStateDto, String> {
 pub fn run() {
     let shared_state: AppState = Arc::new(Mutex::new(CoreState::init_default()));
 
-    // Spawn 160ms background ticker thread + 3.5s offline OCR popup guard
+    // Spawn 160ms background ticker thread + 4s auto-reconnect + 2.5s live OCR popup guard
     spawn_ticker_thread(Arc::clone(&shared_state));
+    spawn_mumu_background_threads(Arc::clone(&shared_state));
     spawn_live_ocr_guard_thread(Arc::clone(&shared_state));
-
-    // Spawn non-blocking startup MuMu12 discovery thread
-    let startup_state = Arc::clone(&shared_state);
-    std::thread::spawn(move || {
-        let target_pkg = startup_state
-            .lock()
-            .map(|c| c.active_app.package_name.clone())
-            .unwrap_or_else(|_| "com.zjwh.android_wh_physicalfitness".to_string());
-        let (status, client_opt, log_msg) = discover_and_connect_mumu(&target_pkg);
-        if let Ok(mut core) = startup_state.lock() {
-            let ok = status.connected;
-            core.mumu_status = status;
-            if client_opt.is_some() {
-                core.engine.attach_client(client_opt);
-            }
-            core.push_log(if ok { "success" } else { "info" }, log_msg);
-        }
-    });
 
     tauri::Builder::default()
         .manage(shared_state)
@@ -3244,6 +3816,8 @@ mod tests {
             last_checkpoint_save: Instant::now(),
             was_moving: false,
             last_punched_cp_count: 0,
+            ocr_cp_done: None,
+            ocr_cp_total: None,
         };
         core.rebuild_route_cache(false);
         core
@@ -3464,5 +4038,19 @@ mod tests {
         assert_eq!(loc["source"], "windows_gps");
         assert_eq!(loc["label"], "Windows 系统 GPS");
         assert_eq!(loc["accuracyM"], 15.0);
+    }
+
+    #[test]
+    fn parse_pconline_gbk_bytes_decodes_chinese_province_and_city() {
+        let mut gbk_json = Vec::new();
+        gbk_json.extend_from_slice(br#"{"pro":""#);
+        gbk_json.extend_from_slice(&[0xBA, 0xFE, 0xB1, 0xB1, 0xCA, 0xA1]);
+        gbk_json.extend_from_slice(br#"","city":""#);
+        gbk_json.extend_from_slice(&[0xCE, 0xE4, 0xBA, 0xBA, 0xCA, 0xD0]);
+        gbk_json.extend_from_slice(br#""}"#);
+
+        let (pro, city) = parse_pconline_geoip_bytes(&gbk_json).expect("decode GBK pconline JSON");
+        assert_eq!(pro, "湖北省");
+        assert_eq!(city, "武汉市");
     }
 }

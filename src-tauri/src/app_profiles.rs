@@ -358,8 +358,8 @@ impl AppProfileStore {
             .filter(|s| !s.is_empty() && s.starts_with("custom_"))
             .unwrap_or_else(|| format!("custom_{clean_slug}"));
 
-        let min_p = input.recommended_min_pace_min.unwrap_or(5.20).clamp(3.6, 8.5);
-        let max_p = input.recommended_max_pace_min.unwrap_or(7.00).clamp(min_p + 0.2, 9.5);
+        let min_p = input.recommended_min_pace_min.unwrap_or(5.20).clamp(3.5, 10.3);
+        let max_p = input.recommended_max_pace_min.unwrap_or(7.00).clamp((min_p + 0.2).min(10.5), 10.5);
         let ratio = input.shake_ratio.unwrap_or(0.45).clamp(0.28, 0.85);
         let keywords: Vec<String> = input
             .verify_keywords

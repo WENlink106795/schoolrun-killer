@@ -44,10 +44,13 @@ interface RightRailProps {
   activeTab: NavTab;
   app: AppState;
   followRunner: boolean;
+  hideCursorOnTip: boolean;
   preflight: PreflightReport | null;
   busyAction: string | null;
   customAppOpen: boolean;
   installedPackages: string[];
+  onToggleHideCursorOnTip: (next: boolean) => void;
+  onOpenGuide: () => void;
   onToggleCustomAppForm: (open: boolean) => void;
   onSelectTargetApp: (appId: string, applyRecommendedPace: boolean) => void;
   onUpsertCustomApp: (input: CustomAppInput) => void;
@@ -112,10 +115,13 @@ export function RightRail({
   activeTab,
   app,
   followRunner,
+  hideCursorOnTip,
   preflight,
   busyAction,
   customAppOpen,
   installedPackages,
+  onToggleHideCursorOnTip,
+  onOpenGuide,
   onToggleCustomAppForm,
   onSelectTargetApp,
   onUpsertCustomApp,
@@ -179,9 +185,9 @@ export function RightRail({
   const paceColorClass =
     tick.paceSPerKm <= 0 || !tick.running
       ? ''
-      : tick.paceSPerKm < 210 || tick.paceSPerKm > 450
+      : tick.paceSPerKm < 210 || tick.paceSPerKm > 630
         ? 'is-danger'
-        : tick.paceSPerKm < 260 || tick.paceSPerKm > 410
+        : tick.paceSPerKm < 240 || tick.paceSPerKm > 570
           ? 'is-warn'
           : 'is-success';
 
@@ -212,8 +218,8 @@ export function RightRail({
   const commitPaceInputs = (minRaw: string, maxRaw: string) => {
     const parsedMin = parsePaceInputMin(minRaw) ?? paceConfig.minPaceMin;
     const parsedMax = parsePaceInputMin(maxRaw) ?? paceConfig.maxPaceMin;
-    const low = Math.max(3.5, Math.min(parsedMin, parsedMax));
-    const high = Math.min(7.5, Math.max(parsedMin, parsedMax));
+    const low = Math.max(3.5, Math.min(10.5, parsedMin, parsedMax));
+    const high = Math.min(10.5, Math.max(3.5, parsedMin, parsedMax));
     setMinPaceInput(formatPaceFromMin(low));
     setMaxPaceInput(formatPaceFromMin(high));
     onUpdatePaceConfig({ ...paceConfig, minPaceMin: low, maxPaceMin: high });
@@ -225,31 +231,52 @@ export function RightRail({
       <section className="rail-card">
         <div className="rail-card-head">
           <span className="rail-card-title">实时遥测</span>
-          <span className={`status-pill ${guardPillClass}`} style={{ height: 21, fontSize: '0.64rem' }}>
+          <span
+            className={`status-pill ${guardPillClass}`}
+            style={{ height: 21, fontSize: '0.64rem' }}
+            data-tip-title="Windows 原生离线 OCR 屏幕守卫"
+            data-tip="后台实时监控模拟器画面：识别到人脸验证或暂停弹窗将在 0.2 秒内自动停表并锁死断点。"
+          >
             <ShieldCheck size={11} />
             {tick.guardLabel}
           </span>
         </div>
 
         <div className="kpi-grid-2x2">
-          <div className="kpi-card">
+          <div
+            className="kpi-card"
+            data-tip-title="累计有效里程"
+            data-tip="本次巡航已跑过的真实测地线累计距离；按 Space 暂停或中途改线续跑时均完整保留。"
+          >
             <span className="kpi-label">已跑距离</span>
             <span className="kpi-value tabular-nums">{tick.distanceKm.toFixed(2)} km</span>
             <span className="kpi-sub">目标 {tick.targetKm.toFixed(1)} km</span>
           </div>
-          <div className="kpi-card">
+          <div
+            className="kpi-card"
+            data-tip-title="实时配速与专属耦合步频"
+            data-tip="根据当前选中的校园跑软件自动应用步幅主导 (34.4+44.5v) 或高频线性 (128+5km/h) 步频模型。"
+          >
             <span className="kpi-label">当前配速</span>
             <span className={`kpi-value tabular-nums ${paceColorClass}`}>{tick.paceStr} /km</span>
             <span className="kpi-sub">
               {tick.speedMs > 0 ? `${tick.speedMs.toFixed(2)} m/s · ${Math.round(tick.cadenceSpm)} spm` : '待命'}
             </span>
           </div>
-          <div className="kpi-card">
+          <div
+            className="kpi-card"
+            data-tip-title="运动耗时与预计剩余时间"
+            data-tip="根据当前实时动态配速自动估算距离达标还需运行的时间。"
+          >
             <span className="kpi-label">用时 / ETA</span>
             <span className="kpi-value tabular-nums">{formatDuration(tick.elapsedS)}</span>
             <span className="kpi-sub">剩余 {formatDuration(tick.etaS)}</span>
           </div>
-          <div className="kpi-card">
+          <div
+            className="kpi-card"
+            data-tip-title="途径点打卡计数"
+            data-tip="联机模式下由本地 WinRT OCR 自动识别模拟器画面已点亮的打卡图标；仿真模式下模拟虚拟 CP 触发。"
+          >
             <span className="kpi-label">打卡 CP</span>
             <span className="kpi-value tabular-nums">
               {tick.cpDone} / {tick.cpTotal}
@@ -262,7 +289,9 @@ export function RightRail({
           type="button"
           className="btn btn-danger btn-lg btn-block"
           onClick={onEmergencyStop}
-          title="快捷键 Space：立即停表并保留当前断点"
+          data-tip-title="紧急停止并锁定断点"
+          data-tip="立即停止虚拟定位推进与步频脉冲，并将当前进度原子持久化落盘；随后可改画路线并点「继续沿路巡航」原地续跑。"
+          data-tip-kbd="Space"
         >
           <OctagonAlert size={15} />
           紧急停止 (Space)
@@ -449,6 +478,12 @@ export function RightRail({
               type="button"
               className="btn btn-primary btn-lg btn-block"
               onClick={handlePrimaryCruise}
+              data-tip-title={hasResumableProgress ? '零瞬移断点续跑' : '开始沿规划路线自动巡航'}
+              data-tip={
+                hasResumableProgress
+                  ? '从当前实时停留坐标平滑接入最新轨迹，保留全部已跑里程，绝不瞬移回起点！'
+                  : '按当前校园跑软件专属拟人步态与随机配速开始沿路线巡航（起跑前请在模拟器 App 内点开始跑步）。'
+              }
             >
               <Play size={14} />
               {hasResumableProgress ? '继续沿路巡航' : '开始沿路巡航'}
@@ -597,11 +632,13 @@ export function RightRail({
             <input
               type="range"
               className="range"
-              min={1.8}
-              max={4.6}
+              min={1.58}
+              max={4.76}
               step={0.05}
-              value={tick.speedMs > 0.5 ? tick.speedMs : 2.8}
+              value={Math.max(1.58, Math.min(4.76, tick.speedMs > 0.5 ? tick.speedMs : 2.8))}
               onChange={(e) => onSetSpeedOverride(Number(e.target.value))}
+              data-tip-title="手动覆盖目标速度"
+              data-tip={`拖动滑块临时接管当前跑步速度（1.58 ~ 4.76 m/s，对应 10'30" ~ 3'30"/km）；若想恢复自动随机配速，可在上方微调配速区间。`}
             />
 
             <div style={{ display: 'grid', gridTemplateColumns: 'repeat(4, 1fr)', gap: 4 }}>
@@ -939,6 +976,8 @@ export function RightRail({
                 className="btn btn-primary btn-sm"
                 disabled={busyAction !== null}
                 onClick={onRunPreflight}
+                data-tip-title="10 项反模拟器风控深度体检"
+                data-tip="针对当前选中的校园跑软件全面核查 Android 12、竖屏比例、客户端安装、ROOT 隐身、零 Mock 定位、高危 Hook 包、硬件指纹、开发者选项、传感器与 GPS 开关。"
               >
                 10项反检测体检
               </button>
@@ -947,7 +986,8 @@ export function RightRail({
                 className="btn btn-soft btn-sm"
                 disabled={busyAction !== null}
                 onClick={onHardenStealth}
-                title="关闭 ROOT、只读系统盘、1080×1920 竖屏、清理 mock_location 与隐藏开发者选项"
+                data-tip-title="一键伪装加固 MuMu12"
+                data-tip="自动关闭 ROOT、锁定只读系统盘与 1080×1920 竖屏、清除系统 mock_location 标记并隐藏开发者选项开关。"
               >
                 一键伪装加固
               </button>
@@ -956,26 +996,35 @@ export function RightRail({
                 className="btn btn-secondary btn-sm"
                 disabled={busyAction !== null}
                 onClick={onProvisionMumu12}
+                data-tip-title="全自动下载静默安装 & 配置 MuMu12"
+                data-tip="若电脑未装模拟器，自动联网拉取网易官方 64 位 Android 12 离线完整包并申请 Windows UAC 管理员权限静默安装；随后自动关闭 ROOT 并配置竖屏实例。"
               >
-                一键配 MuMu12
+                {busyAction === 'mumu12' ? '下载部署中…' : '一键配 MuMu12'}
               </button>
               <button
                 type="button"
                 className="btn btn-secondary btn-sm"
                 disabled={busyAction !== null}
                 onClick={onApplyAntiUpdate}
+                data-tip-title="锁定应用防自动更新策略"
+                data-tip="禁用客户端自升级安装权限与模拟器应用商店自动更新，防止被静默升级到高风控版本。"
               >
-                锁定防更新
+                {busyAction === 'anti' ? '正在锁定…' : '锁定防更新'}
               </button>
             </div>
             {activeApp.packageName === 'com.lptiyu.tanke' && (
               <button
                 type="button"
-                className="btn btn-secondary btn-xs btn-block"
+                className="btn btn-soft btn-xs btn-block"
                 disabled={busyAction !== null}
                 onClick={onProvisionLepao431}
+                data-tip-title="一键联网下载并安装步道乐跑 v4.3.1"
+                data-tip="自动从国内直连高速镜像 / 系统代理下载官方 v4.3.1 (versionCode 231) 稳定版，强制校验 SHA-256 签名，自动降级/装入模拟器并锁定防更新（避免 4.3.3+ 闪退）。"
               >
-                安装本地步道乐跑 v4.3.1 (防 4.3.3+ 闪退专用)
+                <Download size={11} />
+                {busyAction === 'lepao'
+                  ? '正在联网下载 / 安装乐跑 v4.3.1…'
+                  : '联网下载并安装步道乐跑 v4.3.1 (防闪退锁版)'}
               </button>
             )}
 
@@ -1003,9 +1052,34 @@ export function RightRail({
           <section className="rail-card">
             <div className="rail-card-head">
               <span className="rail-card-title">校区侧载与缓存 ({campus.shortName})</span>
-              <span className="status-pill is-success" style={{ height: 19, fontSize: '0.61rem' }}>
-                {campus.campusId}
-              </span>
+              <button
+                type="button"
+                className="btn btn-ghost btn-xs"
+                onClick={onOpenGuide}
+                data-tip-title="打开完整图文操作提示弹窗"
+                data-tip="查看新手四步指南、画布鼠标手势与常见问题解答。"
+                data-tip-kbd="F1"
+              >
+                操作指南
+              </button>
+            </div>
+
+            <div
+              className="toggle-row"
+              data-tip-title="悬浮注释浮现时隐藏指针"
+              data-tip="开启后，当鼠标停留在按钮上浮现操作注释卡片时，会自动隐藏鼠标箭头避免遮挡提示文字；轻轻移动鼠标即刻恢复。"
+            >
+              <div>
+                <div className="toggle-label">悬浮注释时隐藏指针</div>
+                <div className="toggle-desc">防鼠标遮挡提示文字，微移即恢复</div>
+              </div>
+              <button
+                type="button"
+                role="switch"
+                className="switch"
+                aria-checked={hideCursorOnTip}
+                onClick={() => onToggleHideCursorOnTip(!hideCursorOnTip)}
+              />
             </div>
             <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr', gap: 6 }}>
               <button type="button" className="btn btn-secondary btn-xs" onClick={onImportCampus}>
